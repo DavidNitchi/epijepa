@@ -45,10 +45,14 @@
 #   sbatch --export=ALL,RUN_TAG=detach scripts/train_epiwm_rorqual.sh loss.epi.detach_inputs=true
 # Overrides do not change the run name, and a run whose final checkpoint exists is not retrained: give such
 # runs a RUN_TAG, as above, or they will silently reuse the untagged run's checkpoint.
+#   # noise distractor: DISTRACTOR=28 draws a 28-px patch of random colours on every frame, in training and in
+#   # the evaluation that follows, and tags the runs _noise28. The four-arm comparison is one command:
+#   #   bash scripts/launch_distractor_tworoom.sh
+#   sbatch --array=0-1 --export=ALL,DISTRACTOR=28,ARMS="sigreg frame" scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
-# (tworoom: 30k steps, runs tw_*; cube: 60k steps, runs cube_*). For Cube use the wrapper, which carries the
-# right job name and resources: scripts/train_epiwm_cube_rorqual.sh.
+# (tworoom: 30k steps, runs tw_*; cube and pusht: 60k steps, runs cube_* and pusht_*). For Cube and Push-T use
+# the wrappers, which carry the right job name and resources: scripts/train_epiwm_{cube,pusht}_rorqual.sh.
 #
 # Budget: the repo reports ~5 h for TwoRoom's 30k steps on a GPU shared four ways; a dedicated H100 should be
 # well under that, but it has not been timed here. train.py logs `it_s` every 200 steps: after a minute,
@@ -67,7 +71,8 @@ ENV_NAME="${ENV_NAME:-tworoom}"
 case "$ENV_NAME" in
     tworoom) DATA_CFG=tworoom; H5_REL="tworoom.h5";                    PREFIX=tw;   DEFAULT_STEPS=30000 ;;
     cube)    DATA_CFG=ogb;     H5_REL="ogbench/cube_single_expert.h5"; PREFIX=cube; DEFAULT_STEPS=60000 ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube)"; exit 1 ;;
+    pusht)   DATA_CFG=pusht;   H5_REL="pusht_expert_train.h5";         PREFIX=pusht; DEFAULT_STEPS=60000 ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht)"; exit 1 ;;
 esac
 
 # --- grid: task -> (arm, lambda, seed), arm-major then lambda ------------------
@@ -89,7 +94,9 @@ WEIGHT=${WEIGHTS[$(((IDX / ${#SEEDS[@]}) % ${#WEIGHTS[@]}))]}
 SEED=${SEEDS[$((IDX % ${#SEEDS[@]}))]}
 W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGHT"; fi
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${RUN_TAG:+_$RUN_TAG}"
+DISTRACTOR="${DISTRACTOR:-0}"      # side in px of the random-noise patch on every frame (train and eval); 0 = off
+N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
     frame|next|latent|latent_delta)
@@ -97,6 +104,7 @@ case "$ARM" in
     *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
+if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
 
 echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS run=$RUN_NAME"
 
@@ -135,7 +143,7 @@ if [ "$RUN_EVAL" = 1 ] && [ "${DRY_RUN:-0}" != 1 ]; then
 fi
 
 # --- Stage the dataset to node-local NVMe ($SLURM_TMPDIR) ----------------------
-# Training does random reads over the HDF5 (12.8 GB TwoRoom, 102 GB Cube) from 6 workers; those are slow and
+# Training does random reads over the HDF5 (12.8 GB TwoRoom, 46 GB Push-T, 102 GB Cube) from 6 workers; those are slow and
 # jittery on Lustre. The copy is one sequential read. Falls back to $SCRATCH if there is no room or it fails.
 H5_NAME="$H5_REL"
 SRC_H5="$STABLEWM_HOME/datasets/$H5_NAME"
@@ -181,6 +189,6 @@ fi
 
 # --- Evaluate (same GPU, same staged dataset) ----------------------------------
 if [ "$RUN_EVAL" = 1 ]; then
-    ENV_NAME="$ENV_NAME" RUN_NAME="$RUN_NAME" STEPS="$STEPS" bash "$REPO_DIR/scripts/eval_epiwm_rorqual.sh"
+    ENV_NAME="$ENV_NAME" RUN_NAME="$RUN_NAME" STEPS="$STEPS" DISTRACTOR="$DISTRACTOR" bash "$REPO_DIR/scripts/eval_epiwm_rorqual.sh"
 fi
 echo "$(date) $RUN_NAME finished."

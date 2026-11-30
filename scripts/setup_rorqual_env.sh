@@ -15,7 +15,8 @@
 #                       fails with "Could not find a backend" without the ffmpeg plugin
 #   zstandard           unpacks the LeWM dataset tarballs (scripts/download_lewm_data_rorqual.sh)
 #   ogbench, dm_control, pygame, pymunk, shapely
-#                       imported by stable-worldmodel's Cube environment (swm/OGBCube-v0), needed to evaluate Cube
+#                       imported by stable-worldmodel's Cube environment (swm/OGBCube-v0), needed to evaluate Cube;
+#                       pygame, pymunk and shapely are also what the Push-T environment (swm/PushT-v1) imports
 
 set -eo pipefail
 
@@ -52,5 +53,5 @@ MUJOCO_GL=disable "$VENV_PATH/bin/python" -c "import stable_worldmodel, stable_w
 
 echo
 echo "venv ready at $VENV_PATH"
-echo "Next: bash scripts/download_lewm_data_rorqual.sh tworoom|cube   (login node), then"
+echo "Next: bash scripts/download_lewm_data_rorqual.sh tworoom|cube|pusht   (login node), then"
 echo "      mkdir -p outs && sbatch scripts/train_epiwm_rorqual.sh"

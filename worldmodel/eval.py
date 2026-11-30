@@ -14,15 +14,20 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
+from distractor import NoisePatch  # [EpiWM addition]
+
 def img_transform(cfg):
-    transform = transforms.Compose(
-        [
-            transforms.ToImage(),
-            transforms.ToDtype(torch.float32, scale=True),
-            transforms.Normalize(**spt.data.dataset_stats.ImageNet),
-            transforms.Resize(size=cfg.eval.img_size),
-        ]
-    )
+    steps = [
+        transforms.ToImage(),
+        transforms.ToDtype(torch.float32, scale=True),
+        transforms.Normalize(**spt.data.dataset_stats.ImageNet),
+        transforms.Resize(size=cfg.eval.img_size),
+    ]
+    # [EpiWM addition] optional +distractor=<px>: the same random-noise corner patch as train.py's distractor=<px>,
+    # drawn independently for every observation and every goal image the planner is given.
+    if cfg.get("distractor"):
+        steps.append(NoisePatch(cfg.distractor))
+    transform = transforms.Compose(steps)
     return transform
 
 
@@ -52,6 +57,8 @@ def run(cfg: DictConfig):
     assert (
         cfg.plan_config.horizon * cfg.plan_config.action_block <= cfg.eval.eval_budget
     ), "Planning horizon must be smaller than or equal to eval_budget"
+    if cfg.get("distractor"):  # [EpiWM addition] make the patch draws repeatable (the planner has its own generator)
+        torch.manual_seed(cfg.seed)
 
     # create world environment
     cfg.world.max_episode_steps = 2 * cfg.eval.eval_budget

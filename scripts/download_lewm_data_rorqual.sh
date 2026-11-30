@@ -5,15 +5,17 @@
 #   cd $HOME/epijepa
 #   bash scripts/download_lewm_data_rorqual.sh tworoom    #  3.4 GB download ->  12.8 GB tworoom.h5
 #   bash scripts/download_lewm_data_rorqual.sh cube       # 46.2 GB download -> 101.9 GB ogbench/cube_single_expert.h5
+#   bash scripts/download_lewm_data_rorqual.sh pusht      # 13.1 GB download ->  46.3 GB pusht_expert_train.h5
 #
-# Each repo (quentinll/lewm-tworooms, quentinll/lewm-cube) ships one .tar.zst holding a single .h5. It is
+# Each repo (quentinll/lewm-tworooms, -cube, -pusht) ships one file: a .tar.zst holding a single .h5 for
+# TwoRoom and Cube, a bare zstd-compressed .h5 for Push-T. It is
 # unpacked to $STABLEWM_HOME/datasets/<path above> (STABLEWM_HOME defaults to $SCRATCH/stablewm), which is where
-# train.py (data=tworoom / data=ogb) and eval.py (tworoom.yaml / cube.yaml) look for it. Space needed while
-# unpacking is download + unpacked size (Cube: about 150 GB); the tarball is deleted afterwards unless
+# train.py (data=tworoom / ogb / pusht) and eval.py (tworoom.yaml / cube.yaml / pusht.yaml) look for it. Space
+# needed while unpacking is download + unpacked size (Cube: about 150 GB, Push-T: 60 GB); the download is deleted afterwards unless
 # KEEP_TAR=1. Safe to re-run: a finished download or extraction is skipped, an interrupted download resumes.
 #
-# Cube is big: run it inside tmux/screen so a dropped connection does not kill it. Unpacking 102 GB is several
-# minutes of CPU; to keep that off the login node, download only and unpack in a small CPU job (the unpack
+# Cube and Push-T are big: run them inside tmux/screen so a dropped connection does not kill it. Unpacking
+# 46-102 GB is several minutes of CPU; to keep that off the login node, download only and unpack in a small CPU job (the unpack
 # step needs no internet):
 #   DOWNLOAD_ONLY=1 bash scripts/download_lewm_data_rorqual.sh cube
 #   sbatch --account=<your-account> --time=1:00:00 --cpus-per-task=2 --mem=8G -o outs/unpack-cube-%j.out \
@@ -28,7 +30,8 @@ DATASET="${1:-}"
 case "$DATASET" in
     tworoom) HF_REPO="quentinll/lewm-tworooms"; TAR_NAME="tworoom.tar.zst";            H5_REL="tworoom.h5" ;;
     cube)    HF_REPO="quentinll/lewm-cube";     TAR_NAME="cube_single_expert.tar.zst"; H5_REL="ogbench/cube_single_expert.h5" ;;
-    *) echo "usage: bash scripts/download_lewm_data_rorqual.sh tworoom|cube"; exit 1 ;;
+    pusht)   HF_REPO="quentinll/lewm-pusht";    TAR_NAME="pusht_expert_train.h5.zst";  H5_REL="pusht_expert_train.h5" ;;
+    *) echo "usage: bash scripts/download_lewm_data_rorqual.sh tworoom|cube|pusht"; exit 1 ;;
 esac
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -68,28 +71,43 @@ import os, sys, tarfile, time
 import zstandard
 
 src, dest = sys.argv[1:3]
-found, t0 = [], time.time()
-with open(src, "rb") as f, zstandard.ZstdDecompressor(max_window_size=2**31).stream_reader(f) as z, \
-        tarfile.open(fileobj=z, mode="r|") as tar:
-    for m in tar:
-        if not (m.isfile() and m.name.endswith(".h5")):
-            continue
-        out = os.path.join(dest, os.path.basename(m.name))
-        done, mark = 0, 0
-        with tar.extractfile(m) as r, open(out + ".part", "wb") as w:
-            while chunk := r.read(16 << 20):
-                w.write(chunk)
-                done += len(chunk)
-                if done - mark >= 10 << 30:  # progress every 10 GiB
-                    mark = done
-                    print(f"        {done / 1e9:6.1f} / {m.size / 1e9:.1f} GB  ({time.time() - t0:.0f}s)", flush=True)
-        if done != m.size:
-            sys.exit(f"ERROR: {m.name}: wrote {done} of {m.size} bytes")
-        os.replace(out + ".part", out)
-        found.append(out)
-        print(f"wrote   {out} ({m.size / 1e9:.2f} GB in {time.time() - t0:.0f}s)", flush=True)
-if not found:
-    sys.exit("ERROR: no .h5 member in the archive")
+t0 = time.time()
+
+
+def copy(r, out, size=None):
+    """Stream r to out.part, report progress, rename when complete (and the size matches, if known)."""
+    done, mark = 0, 0
+    with open(out + ".part", "wb") as w:
+        while chunk := r.read(16 << 20):
+            w.write(chunk)
+            done += len(chunk)
+            if done - mark >= 10 << 30:  # progress every 10 GiB
+                mark = done
+                total = f" / {size / 1e9:.1f}" if size else ""
+                print(f"        {done / 1e9:6.1f}{total} GB  ({time.time() - t0:.0f}s)", flush=True)
+    if size and done != size:
+        sys.exit(f"ERROR: {out}: wrote {done} of {size} bytes")
+    os.replace(out + ".part", out)
+    print(f"wrote   {out} ({done / 1e9:.2f} GB in {time.time() - t0:.0f}s)", flush=True)
+
+
+with open(src, "rb") as f:
+    size = zstandard.get_frame_parameters(f.read(32)).content_size
+    f.seek(0)
+    z = zstandard.ZstdDecompressor(max_window_size=2**31).stream_reader(f)
+    if src.endswith(".tar.zst"):
+        found = 0
+        with tarfile.open(fileobj=z, mode="r|") as tar:
+            for m in tar:
+                if m.isfile() and m.name.endswith(".h5"):
+                    with tar.extractfile(m) as r:
+                        copy(r, os.path.join(dest, os.path.basename(m.name)), m.size)
+                    found += 1
+        if not found:
+            sys.exit("ERROR: no .h5 member in the archive")
+    else:  # a bare zstd-compressed file: <name>.h5.zst -> <name>.h5
+        known = size not in (0, zstandard.CONTENTSIZE_UNKNOWN, zstandard.CONTENTSIZE_ERROR)
+        copy(z, os.path.join(dest, os.path.basename(src)[: -len(".zst")]), size if known else None)
 PYEOF
     [ -s "$H5" ] || { echo "ERROR: $H5 missing after extraction."; exit 1; }
     if [ "${KEEP_TAR:-0}" != 1 ]; then rm -f "$TAR"; fi

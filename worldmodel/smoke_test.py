@@ -76,4 +76,16 @@ assert abs(s_noise) < 0.05 * s_struct, (s_noise, s_struct)
 print(f"held-out score: noise {s_noise:.1f} vs readable structure {s_struct:.1f}")
 (l_pred - cfg.loss.epi.weight * s / float(s.detach())).backward()
 assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+# noise distractor: one independent patch per frame, nothing else touched, same call in train and eval layouts
+from distractor import NoisePatch  # noqa: E402
+
+clean = torch.zeros(4, 3, 224, 224)
+noisy = NoisePatch(28)(clean)
+changed = (noisy != clean).any(1)  # [frame, H, W]
+assert changed[:, :28, 196:].all() and not changed[:, 28:, :].any() and not changed[:, :, :196].any()
+assert clean.abs().sum() == 0, "input must not be modified in place"
+assert not torch.equal(noisy[0], noisy[1]), "each frame needs its own pattern"
+assert NoisePatch(28)(torch.zeros(3, 224, 224)).shape == (3, 224, 224) and NoisePatch(28)(torch.zeros(2, 4, 3, 224, 224)).shape == (2, 4, 3, 224, 224)
+assert train.load_cfg(base + ["distractor=28"]).distractor == 28 and train.load_cfg(base).distractor == 0
+print("noise distractor ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

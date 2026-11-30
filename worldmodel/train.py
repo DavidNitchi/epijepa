@@ -22,6 +22,8 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            readout is fitted on each half of the batch's windows and only structure both fits agree on counts,
            so unpredictable embeddings earn ~0 instead of most of the score. S0 stays the in-sample score of the
            untrained model, so lambda means the same with and without it; `epi_in` logs the in-sample score.
+  Distractor: distractor=28 (any arm) overwrites a 28-px corner patch of every frame with random colours, redrawn
+           per frame (distractor.NoisePatch). Evaluate such a model with `eval.py ... +distractor=28`.
 
 Settings behind the reported results (steps matter: the cosine schedule spans max_steps):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.weight=0.03 max_steps=30000  run_name=tw_epi
@@ -53,6 +55,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
+from distractor import NoisePatch  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -70,6 +73,7 @@ def load_cfg(argv):
     cfg.model = OmegaConf.load(HERE / f"config/train/model/{cli.pop('model', 'sigreg')}.yaml")
     cfg.run_name, cfg.max_steps, cfg.ckpt_every, cfg.log_every = "unnamed", 60000, 10000, 200
     cfg.out_dir = "runs"
+    cfg.distractor = 0  # side in px of the random-noise patch drawn on every frame (distractor.py); 0 = off
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")
@@ -123,6 +127,8 @@ def main():
         name = name.replace(".lance", ".h5")  # the HF mirror ships HDF5
     dataset = swm.data.load_dataset(name, transform=None, **dcfg)
     transforms = [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
+    if cfg.distractor:  # last image step, so the encoder and the frame reservoir both see the patch
+        transforms += [spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels")]
     transforms += [get_column_normalizer(dataset, c, c) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
     dataset.transform = spt.data.transforms.Compose(*transforms)
     cfg.model.action_encoder.input_dim = cfg.data.dataset.frameskip * dataset.get_dim("action")
@@ -157,7 +163,7 @@ def main():
     out_dir = Path(cfg.out_dir) / cfg.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(cfg, out_dir / "config.yaml")
-    print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} steps={T} train={len(train_set)} val={len(val_set)} "
+    print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} steps={T} train={len(train_set)} val={len(val_set)} "
           f"params={sum(p.numel() for p in model.parameters()) / 1e6:.1f}M", flush=True)
 
     def forward(batch):

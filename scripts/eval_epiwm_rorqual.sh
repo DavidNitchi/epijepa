@@ -15,23 +15,31 @@
 #   sbatch --export=ALL,RUN_NAME=tw_latent_s3072_w0.1,EVAL_SETS="500" scripts/eval_epiwm_rorqual.sh
 #   sbatch --export=ALL,RUN_NAME=tw_latent_s3072_w0.1,STEPS=20000 scripts/eval_epiwm_rorqual.sh   # earlier checkpoint
 #   sbatch --export=ALL,ENV_NAME=cube,RUN_NAME=cube_latent_s3072_w0.1 scripts/eval_epiwm_rorqual.sh
+#   sbatch --export=ALL,ENV_NAME=pusht,RUN_NAME=pusht_latent_s3072_w0.1_ho scripts/eval_epiwm_rorqual.sh
+#   # a model trained with the noise distractor is evaluated with it (the training script passes this on):
+#   sbatch --export=ALL,RUN_NAME=tw_frame_s3072_noise28,DISTRACTOR=28 scripts/eval_epiwm_rorqual.sh
+#   # DISTRACTOR is independent of the run, so a model trained on clean frames can also be tested with the
+#   # patch present only at evaluation (the summary line records it):
+#   sbatch --export=ALL,RUN_NAME=tw_frame_s3072,DISTRACTOR=28 scripts/eval_epiwm_rorqual.sh
 #   # only check that the environment builds and renders on a GPU node (no checkpoint needed):
 #   sbatch --time=0:10:00 --export=ALL,ENV_NAME=cube,PREFLIGHT_ONLY=1 scripts/eval_epiwm_rorqual.sh
 #
-# ENV_NAME: tworoom (default) or cube. EVAL_SETS are the repo's evaluation sets: 50 ("paper-50") and 200. A set
-# larger than the environment's parallel limit (TwoRoom 200, Cube 50: the repo chunks Cube for host RAM) is
+# ENV_NAME: tworoom (default), cube or pusht. EVAL_SETS are the repo's evaluation sets: 50 ("paper-50") and 200. A set
+# larger than the environment's parallel limit (TwoRoom and Push-T 200, Cube 50: the repo chunks Cube for host RAM) is
 # split into chunks of 50 starts with +eval_chunk=i/n, exactly as the repo does (pooling the chunks reproduces
 # the unchunked start set), and the chunk success rates are averaged.
 # Published numbers to compare against (worldmodel/analysis/scores/scorecard.md), paper-50 / n=200 / n=500:
 #   TwoRoom 30k:  EpiWM (frame) lambda=0.03, 3 seeds  100 / 100 / 99.9     SIGReg retrain, 2 seeds  89 / 85.5 / 87.9
 #   Cube 60k:     EpiWM (frame) lambda=0.03, 3 seeds  70.7 / 73.2 / 71.5   SIGReg retrain, 2 seeds  73 / 64.0 / 65.5
+#   Push-T 60k:   EpiWM (frame) lambda=0.1,  3 seeds  92 / 89.3 / 88.5     SIGReg retrain, 2 seeds  89 / 87.3 / 88.6
 #
 # Rendering: Cube is a MuJoCo scene rendered off-screen. The script first builds the environment and renders one
 # frame, trying MUJOCO_GL=egl (GPU) and then osmesa (software); the first that works is used for the evaluation.
 # Set MUJOCO_GL_CANDIDATES to change the list. TwoRoom is 2-D and does not use MuJoCo.
 #
 # Output: eval.py appends config + metrics to $STABLEWM_HOME/<run>/<env>_results.txt and writes the episode
-# videos next to it; this script also appends "run  checkpoint  n  success%" to <repo>/outs/<env>_success.tsv.
+# videos next to it; this script also appends "run  checkpoint  n  success%  date  [distractor=<px>]" to
+# <repo>/outs/<env>_success.tsv. The videos are written from the raw frames, so they never show the noise patch.
 
 # Don't use `-u`: virtualenv/activate scripts reference unbound vars.
 set -eo pipefail
@@ -42,12 +50,17 @@ case "$ENV_NAME" in
              DEFAULT_STEPS=30000; DEFAULT_PARALLEL=200 ;;
     cube)    EVAL_CFG=cube.yaml;    RESULTS_FILE=ogb_cube_results.txt; H5_REL="ogbench/cube_single_expert.h5"
              DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50 ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube)"; exit 1 ;;
+    pusht)   EVAL_CFG=pusht.yaml;   RESULTS_FILE=pusht_results.txt;    H5_REL="pusht_expert_train.h5"
+             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=200 ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht)"; exit 1 ;;
 esac
 STEPS="${STEPS:-$DEFAULT_STEPS}"
 EVAL_SETS="${EVAL_SETS:-50 200}"
 CHUNK=50                             # starts per chunk for sets larger than MAX_PARALLEL
 MAX_PARALLEL="${MAX_PARALLEL:-$DEFAULT_PARALLEL}"
+DISTRACTOR="${DISTRACTOR:-0}"        # side in px of the random-noise patch on observation and goal images; 0 = off
+EXTRA_ARGS=(); D_NOTE=""
+if [ "$DISTRACTOR" != 0 ]; then EXTRA_ARGS=("+distractor=$DISTRACTOR"); D_NOTE="distractor=$DISTRACTOR"; fi
 
 run() {  # echo the command; skip it under DRY_RUN=1
     echo "+ $*"
@@ -116,17 +129,17 @@ HYDRA_DIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/hydra_${RUN_NAME}_$$"   # keep hydra
 
 for N in $EVAL_SETS; do
     if [ "$N" -le "$MAX_PARALLEL" ]; then NCHUNK=1; else NCHUNK=$(( (N + CHUNK - 1) / CHUNK )); fi
-    echo "$(date) evaluating $POLICY on $N starts ($NCHUNK chunk(s))"
+    echo "$(date) evaluating $POLICY on $N starts ($NCHUNK chunk(s)) $D_NOTE"
     for (( i = 0; i < NCHUNK; i++ )); do
         CHUNK_ARG=()
         if [ "$NCHUNK" -gt 1 ]; then CHUNK_ARG=("+eval_chunk=$i/$NCHUNK"); fi
         run python eval.py "--config-name=$EVAL_CFG" "policy=$POLICY" "eval.num_eval=$N" \
-            "cache_dir=$DATA_ROOT" "hydra.run.dir=$HYDRA_DIR/n${N}_$i" "${CHUNK_ARG[@]}"
+            "cache_dir=$DATA_ROOT" "hydra.run.dir=$HYDRA_DIR/n${N}_$i" "${CHUNK_ARG[@]}" "${EXTRA_ARGS[@]}"
     done
     if [ "${DRY_RUN:-0}" != 1 ]; then
         # eval.py appends one "metrics: {... 'success_rate': X ...}" line per call: average this set's chunks.
         RATE=$(grep -o "'success_rate': [0-9.]*" "$RESULTS" | tail -n "$NCHUNK" | awk '{s += $2} END {printf "%.1f", s / NR}')
-        echo "$(date) RESULT run=$RUN_NAME checkpoint=step$STEPS n=$N success=$RATE%"
-        printf '%s\tstep%s\t%s\t%s\t%s\n' "$RUN_NAME" "$STEPS" "$N" "$RATE" "$(date +%F)" >> "$SUMMARY"
+        echo "$(date) RESULT run=$RUN_NAME checkpoint=step$STEPS n=$N success=$RATE% $D_NOTE"
+        printf '%s\tstep%s\t%s\t%s\t%s\t%s\n' "$RUN_NAME" "$STEPS" "$N" "$RATE" "$(date +%F)" "$D_NOTE" >> "$SUMMARY"
     fi
 done
