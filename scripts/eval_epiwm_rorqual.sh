@@ -58,7 +58,7 @@ STEPS="${STEPS:-$DEFAULT_STEPS}"
 EVAL_SETS="${EVAL_SETS:-50 200}"
 CHUNK=50                             # starts per chunk for sets larger than MAX_PARALLEL
 MAX_PARALLEL="${MAX_PARALLEL:-$DEFAULT_PARALLEL}"
-DISTRACTOR="${DISTRACTOR:-0}"        # side in px of the random-noise patch on observation and goal images; 0 = off
+DISTRACTOR="${DISTRACTOR:-0}"        # noise on observation and goal images: 28 = corner patch, s12 = scattered cells; 0 = off
 EXTRA_ARGS=(); D_NOTE=""
 if [ "$DISTRACTOR" != 0 ]; then EXTRA_ARGS=("+distractor=$DISTRACTOR"); D_NOTE="distractor=$DISTRACTOR"; fi
 

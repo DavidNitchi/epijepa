@@ -23,8 +23,8 @@ def img_transform(cfg):
         transforms.Normalize(**spt.data.dataset_stats.ImageNet),
         transforms.Resize(size=cfg.eval.img_size),
     ]
-    # [EpiWM addition] optional +distractor=<px>: the same random-noise corner patch as train.py's distractor=<px>,
-    # drawn independently for every observation and every goal image the planner is given.
+    # [EpiWM addition] optional +distractor=<spec>: the same per-frame noise as train.py's distractor=<spec> (28 =
+    # corner patch, s12 = 12 scattered cells), drawn independently for every observation and goal image.
     if cfg.get("distractor"):
         steps.append(NoisePatch(cfg.distractor))
     transform = transforms.Compose(steps)

@@ -87,5 +87,15 @@ assert clean.abs().sum() == 0, "input must not be modified in place"
 assert not torch.equal(noisy[0], noisy[1]), "each frame needs its own pattern"
 assert NoisePatch(28)(torch.zeros(3, 224, 224)).shape == (3, 224, 224) and NoisePatch(28)(torch.zeros(2, 4, 3, 224, 224)).shape == (2, 4, 3, 224, 224)
 assert train.load_cfg(base + ["distractor=28"]).distractor == 28 and train.load_cfg(base).distractor == 0
+# scatter layout on a white frame with a red "agent": 12 cells per frame, different per frame, none near the agent
+mean, std = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1), torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
+frame = torch.ones(3, 224, 224)
+frame[1:, 100:114, 60:74] = 0.0                                   # a pure-red square: cell row 7, column 4
+clean = ((frame - mean) / std).expand(6, 3, 224, 224)
+noisy = NoisePatch(train.load_cfg(base + ["distractor=s12"]).distractor)(clean)
+cells = (noisy != clean).any(1).view(6, 16, 14, 16, 14).any(4).any(2)   # [frame, cell row, cell column]
+assert (cells.sum((1, 2)) <= 12).all() and (cells.sum((1, 2)) >= 10).all(), cells.sum((1, 2))  # a grey equal to white is invisible
+assert not cells[:, 6:9, 3:6].any(), "cells on or next to the agent must stay clean"
+assert not torch.equal(cells[0], cells[1]), "each frame needs its own cells"
 print("noise distractor ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

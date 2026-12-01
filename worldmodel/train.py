@@ -22,8 +22,9 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            readout is fitted on each half of the batch's windows and only structure both fits agree on counts,
            so unpredictable embeddings earn ~0 instead of most of the score. S0 stays the in-sample score of the
            untrained model, so lambda means the same with and without it; `epi_in` logs the in-sample score.
-  Distractor: distractor=28 (any arm) overwrites a 28-px corner patch of every frame with random colours, redrawn
-           per frame (distractor.NoisePatch). Evaluate such a model with `eval.py ... +distractor=28`.
+  Distractor: distractor=28 (any arm) overwrites a 28-px corner patch of every frame with random colours, and
+           distractor=s12 overwrites 12 randomly placed 14-px cells with random grey levels (never on the agent),
+           both redrawn per frame (distractor.NoisePatch). Evaluate such a model with `eval.py ... +distractor=<same>`.
 
 Settings behind the reported results (steps matter: the cosine schedule spans max_steps):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.weight=0.03 max_steps=30000  run_name=tw_epi
@@ -73,7 +74,7 @@ def load_cfg(argv):
     cfg.model = OmegaConf.load(HERE / f"config/train/model/{cli.pop('model', 'sigreg')}.yaml")
     cfg.run_name, cfg.max_steps, cfg.ckpt_every, cfg.log_every = "unnamed", 60000, 10000, 200
     cfg.out_dir = "runs"
-    cfg.distractor = 0  # side in px of the random-noise patch drawn on every frame (distractor.py); 0 = off
+    cfg.distractor = 0  # noise drawn on every frame (distractor.py): 28 = corner patch of 28 px, s12 = 12 scattered cells; 0 = off
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")

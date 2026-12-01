@@ -45,9 +45,10 @@
 #   sbatch --export=ALL,RUN_TAG=detach scripts/train_epiwm_rorqual.sh loss.epi.detach_inputs=true
 # Overrides do not change the run name, and a run whose final checkpoint exists is not retrained: give such
 # runs a RUN_TAG, as above, or they will silently reuse the untagged run's checkpoint.
-#   # noise distractor: DISTRACTOR=28 draws a 28-px patch of random colours on every frame, in training and in
-#   # the evaluation that follows, and tags the runs _noise28. The four-arm comparison is one command:
-#   #   bash scripts/launch_distractor_tworoom.sh
+#   # noise distractor, in training and in the evaluation that follows: DISTRACTOR=28 draws a 28-px corner patch
+#   # of random colours on every frame, DISTRACTOR=s12 noises 12 randomly placed 14-px cells per frame (never the
+#   # agent). Runs are tagged _noise28 / _noises12. The four-arm comparison is one command:
+#   #   [DISTRACTOR=s12] bash scripts/launch_distractor_tworoom.sh
 #   sbatch --array=0-1 --export=ALL,DISTRACTOR=28,ARMS="sigreg frame" scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
@@ -94,7 +95,7 @@ WEIGHT=${WEIGHTS[$(((IDX / ${#SEEDS[@]}) % ${#WEIGHTS[@]}))]}
 SEED=${SEEDS[$((IDX % ${#SEEDS[@]}))]}
 W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGHT"; fi
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
-DISTRACTOR="${DISTRACTOR:-0}"      # side in px of the random-noise patch on every frame (train and eval); 0 = off
+DISTRACTOR="${DISTRACTOR:-0}"      # per-frame noise in train and eval: 28 = corner patch (px), s12 = 12 scattered cells; 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
