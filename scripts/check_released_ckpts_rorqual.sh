@@ -29,16 +29,20 @@ VENV_PATH="${VENV_PATH:-$REPO_DIR/.venv}"
 STABLEWM_HOME="${STABLEWM_HOME:-${SCRATCH:-$PWD}/stablewm}"
 EVAL_SETS="${EVAL_SETS:-50 200}"
 ENVS=("$@"); [ "${#ENVS[@]}" -gt 0 ] || ENVS=(tworoom pusht cube)
-HF="${HF_BASE:-https://huggingface.co}"
 
 [ -x "$VENV_PATH/bin/python" ] || { echo "ERROR: no venv at $VENV_PATH; run scripts/setup_rorqual_env.sh first."; exit 1; }
-if command -v module >/dev/null 2>&1; then module load httpproxy 2>/dev/null || true; fi
+# Downloads go through the venv's huggingface_hub (the same code path as `uv run hf download`), not curl: on
+# Rorqual, plain curl to huggingface.co got 403 Forbidden while `hf download` worked. No `module load httpproxy`
+# here either: its proxy is meant for compute nodes and can refuse hosts the login node reaches directly.
+# Files are cached in $HF_HOME (default ~/.cache/huggingface, ~430 MB for all three environments) and copied out.
 
-fetch() {  # fetch <url> <destination>
-    if [ -s "$2" ]; then echo "have    $2"; return; fi
-    echo "fetch   $1"
-    curl -fL --retry 5 --retry-delay 10 -o "$2.part" "$1"
-    mv "$2.part" "$2"
+fetch() {  # fetch <hf repo> <file in repo> <destination>
+    if [ -s "$3" ]; then echo "have    $3"; return; fi
+    echo "fetch   $1/$2"
+    local src
+    src="$("$VENV_PATH/bin/python" -c 'import sys; from huggingface_hub import hf_hub_download; print(hf_hub_download(sys.argv[1], sys.argv[2]))' "$1" "$2" | tail -n 1)"
+    cp -L "$src" "$3.part"
+    mv "$3.part" "$3"
 }
 
 mkdir -p "$REPO_DIR/outs"
@@ -51,13 +55,13 @@ for env in "${ENVS[@]}"; do
         *) echo "ERROR: unknown environment '$env' (tworoom pusht cube)"; exit 1 ;;
     esac
     d="$STABLEWM_HOME/checkpoints/released_epiwm_$env"; mkdir -p "$d"
-    fetch "$HF/basilboy/epiwm/resolve/main/$env/config.json" "$d/config.json"
-    fetch "$HF/basilboy/epiwm/resolve/main/$env/weights.pt" "$d/weights.pt"
+    fetch basilboy/epiwm "$env/config.json" "$d/config.json"
+    fetch basilboy/epiwm "$env/weights.pt" "$d/weights.pt"
 
     d="$STABLEWM_HOME/checkpoints/released_lewm_$env"; mkdir -p "$d"
-    fetch "$HF/quentinll/$lewm_repo/resolve/main/config.json" "$d/config.json"
+    fetch "quentinll/$lewm_repo" config.json "$d/config.json"
     if [ ! -s "$d/weights.pt" ]; then
-        fetch "$HF/quentinll/$lewm_repo/resolve/main/weights.pt" "$d/original_transformers4.bin"  # not *.pt: load_pretrained
+        fetch "quentinll/$lewm_repo" weights.pt "$d/original_transformers4.bin"  # not *.pt: load_pretrained
         "$VENV_PATH/bin/python" "$REPO_DIR/worldmodel/convert_hf4_ckpt.py" "$d/original_transformers4.bin" "$d/weights.pt"
     else
         echo "have    $d/weights.pt"
