@@ -34,6 +34,12 @@ ENVS=("$@"); [ "${#ENVS[@]}" -gt 0 ] || ENVS=(tworoom pusht cube)
 # Downloads go through the venv's huggingface_hub (the same code path as `uv run hf download`), not curl: on
 # Rorqual, plain curl to huggingface.co got 403 Forbidden while `hf download` worked. No `module load httpproxy`
 # here either: its proxy is meant for compute nodes and can refuse hosts the login node reaches directly.
+# Proxy variables are cleared too: if httpproxy is loaded in the calling shell (module list), its proxy answers
+# CONNECT huggingface.co with 403 Forbidden. Set KEEP_PROXY=1 to keep them.
+if [ "${KEEP_PROXY:-0}" != 1 ]; then
+    if command -v module >/dev/null 2>&1; then module unload httpproxy 2>/dev/null || true; fi
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+fi
 # Files are cached in $HF_HOME (default ~/.cache/huggingface, ~430 MB for all three environments) and copied out.
 
 fetch() {  # fetch <hf repo> <file in repo> <destination>
