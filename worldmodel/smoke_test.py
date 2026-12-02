@@ -67,6 +67,14 @@ for target, detach in (("frame", False), ("next", False), ("latent", False), ("l
     print(f"target={target:12s} detach_inputs={detach!s:5s} rows={rows[0].shape[0]:3d} S={float(s):7.2f} "
           f"held-out S={float(sh):7.2f} grad reaches frames {want}")
 
+# deeper latent reservoir (loss.epi.latent_depth=2): same first/last layers as depth 1, score and gradient sane
+lat2 = LatentReservoir(cfg.model.projector.output_dim, A, cfg.loss.epi.width, cfg.loss.epi.reservoir_seed, depth=2).eval()
+assert torch.equal(lat2.fz.weight, lat.fz.weight) and torch.equal(lat2.out.weight, lat.out.weight) and len(lat2.mid) == 1
+s2 = latent_dynamics_epiplexity(*train.reg_rows(emb, batch["pixels"], batch["action"], "latent"), lat2)
+g2 = torch.autograd.grad(s2, emb, retain_graph=True)[0]
+assert torch.isfinite(s2) and s2 > 0 and torch.isfinite(g2).all() and g2.abs().sum() > 0
+print(f"latent reservoir depth=2: S={float(s2):7.2f}")
+
 # held-out scoring at the training row count: noise must earn ~nothing, structure must not
 g = torch.Generator().manual_seed(0)
 h = torch.randn(384, 192, generator=g)

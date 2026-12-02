@@ -100,18 +100,29 @@ class LatentReservoir(nn.Module):
 
     z and a enter through separate random layers and are summed, so a low-dimensional action is not drowned
     out by a 192-d latent (each branch has the same output variance for unit-variance inputs).
+
+    depth = number of hidden layers (default 1: in -> 512 -> ELU -> width). Each extra hidden layer is
+    Linear(hidden, hidden) -> non-affine LayerNorm -> ELU, as the CNN reservoir normalises before its ELUs:
+    under PyTorch's default init the pre-activations shrink ~2x per layer, so without the norm an extra layer
+    would sit in ELU's near-linear range and add little. The extra layers are drawn after the original
+    ones, so depth=1 reproduces the earlier reservoir weight for weight.
     """
 
-    def __init__(self, z_dim, a_dim, width, seed, hidden=512):
+    def __init__(self, z_dim, a_dim, width, seed, hidden=512, depth=1):
         super().__init__()
+        assert depth >= 1, depth
         with torch.random.fork_rng():
             torch.manual_seed(seed)
             self.fz, self.fa = nn.Linear(z_dim, hidden), nn.Linear(a_dim, hidden, bias=False)
             self.out = nn.Linear(hidden, width)
+            self.mid = nn.ModuleList(nn.Linear(hidden, hidden) for _ in range(depth - 1))
         self.requires_grad_(False)
 
     def forward(self, z, a):
-        return self.out(F.elu(self.fz(z) + self.fa(a)))
+        h = F.elu(self.fz(z) + self.fa(a))
+        for m in self.mid:
+            h = F.elu(F.layer_norm(m(h), (h.shape[-1],)))
+        return self.out(h)
 
 
 def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False):

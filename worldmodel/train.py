@@ -147,7 +147,8 @@ def main():
     reservoir = Reservoir(cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).to(dev).eval()  # frozen random CNN
     if latent:  # frozen random MLP on (z_t, a_t) instead of a CNN on frames
         lat_res = LatentReservoir(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
-                                  cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).to(dev).eval()
+                                  cfg.loss.epi.width, cfg.loss.epi.reservoir_seed,
+                                  depth=cfg.loss.epi.latent_depth).to(dev).eval()
 
     heldout = bool(cfg.loss.epi.heldout)
 
