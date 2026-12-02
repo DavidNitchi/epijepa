@@ -52,7 +52,7 @@ export OMP_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CP
 if python -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)" 2>/dev/null; then
     DEC_STEPS=4000; DEC_SIZE=96
 else
-    DEC_STEPS=1500; DEC_SIZE=64
+    DEC_STEPS=4000; DEC_SIZE=96
 fi
 
 ENV_NAME="${ENV_NAME:-cube}"

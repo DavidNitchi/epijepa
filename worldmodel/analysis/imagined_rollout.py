@@ -73,7 +73,7 @@ def find_checkpoint(run, ckpt):
     d = Path(os.environ["STABLEWM_HOME"]) / "checkpoints" / run
     if ckpt:
         return f"{run}/{ckpt}" if (d / ckpt).exists() else None
-    steps = sorted(d.glob("weights_step*.pt"), key=lambda p: int(re.search(r"(\\d+)", p.stem).group(1)))
+    steps = sorted(d.glob("weights_step*.pt"), key=lambda p: int(re.search(r"(\d+)", p.stem).group(1)))
     return f"{run}/{steps[-1].name}" if steps else (f"{run}/weights.pt" if (d / "weights.pt").exists() else None)
 
 
