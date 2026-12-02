@@ -2,15 +2,16 @@
 
 #SBATCH --job-name=epiwm-latent-map
 #SBATCH --account=rrg-bengioy-ad   # <-- EDIT: your DRAC allocation (rrg-.../def-...)
-#SBATCH --gpus-per-node=h100:1     # only to be quick: 8 models x 3000 frames is about a minute on a GPU
-#SBATCH --cpus-per-task=4
-#SBATCH --mem=24G
+#SBATCH --cpus-per-task=16         # CPU by default: NO gpu line, so it starts without waiting for a GPU.
+                                   # 8 models x 3000 frames is a few minutes on 16 cores
+#SBATCH --mem=32G
 #SBATCH --time=0:30:00
 #SBATCH -o outs/%x-%j.out          # relative to the submit dir; `mkdir -p outs` first
 
 # "The latent space as a map" figures for TwoRoom (worldmodel/analysis/latent_map.py): random dataset frames are
 # encoded by each model and drawn coloured by the agent's true position.
 #   sbatch scripts/latent_map_rorqual.sh
+#   sbatch --gpus-per-node=h100:1 --cpus-per-task=4 scripts/latent_map_rorqual.sh   # on a GPU instead
 # Default grid: one row for the models trained on clean frames, one for the models trained (and here shown) with
 # the scattered-noise distractor, one column per regulariser, seed 3072:
 #   SIGReg | Frame score (lambda 0.03) | Latent score (lambda 0.1) | Latent score, held-out (lambda 0.1)
@@ -21,7 +22,6 @@
 #   sbatch --export=ALL,NOISE=28 scripts/latent_map_rorqual.sh               # the corner-patch runs instead
 #   # any other set of panels: RUNS is a ;-separated list of  Row/Column=run[@distractor][:checkpoint]
 #   sbatch --export=ALL,RUNS="Lambda 0.03/Latent=tw_latent_s3072;Lambda 0.1/Latent=tw_latent_s3072_w0.1" scripts/latent_map_rorqual.sh
-# It also runs without a GPU (a few minutes): bash scripts/latent_map_rorqual.sh
 #
 # Output: <repo>/results/latent_map[_<tag>]/latent_map_{probe,cost,pca}.png, latent_map_metrics.json and
 # latent_map_data.npz (OUT overrides the folder). The job log prints the metrics table. To get the figures to
@@ -36,6 +36,9 @@ source "$VENV_PATH/bin/activate"
 export STABLEWM_HOME="${STABLEWM_HOME:-$SCRATCH/stablewm}"
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HDF5_USE_FILE_LOCKING=FALSE
 export MPLCONFIGDIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/mpl_$$"
+# CPU threads: without this PyTorch counts every core of the node, not the ones this job was given, and crawls.
+CPUS="${SLURM_CPUS_PER_TASK:-$(nproc)}"
+export OMP_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CPUS"
 
 SEED="${SEED:-3072}"
 NOISE="${NOISE:-s12}"
