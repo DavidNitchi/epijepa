@@ -21,6 +21,9 @@
 #   # DISTRACTOR is independent of the run, so a model trained on clean frames can also be tested with the
 #   # patch present only at evaluation (the summary line records it):
 #   sbatch --export=ALL,RUN_NAME=tw_frame_s3072,DISTRACTOR=28 scripts/eval_epiwm_rorqual.sh
+#   # a checkpoint file with another name (CKPT_FILE), e.g. the authors' released ones fetched by
+#   # scripts/check_released_ckpts_rorqual.sh into $STABLEWM_HOME/checkpoints/released_*/weights.pt:
+#   sbatch --export=ALL,RUN_NAME=released_lewm_tworoom,CKPT_FILE=weights.pt scripts/eval_epiwm_rorqual.sh
 #   # only check that the environment builds and renders on a GPU node (no checkpoint needed):
 #   sbatch --time=0:10:00 --export=ALL,ENV_NAME=cube,PREFLIGHT_ONLY=1 scripts/eval_epiwm_rorqual.sh
 #
@@ -116,7 +119,8 @@ RUN_NAME="${RUN_NAME:?set RUN_NAME, e.g. --export=ALL,RUN_NAME=tw_latent_s3072_w
 # evaluation reads only a few hundred rows plus the action column, so $SCRATCH is fine.
 DATA_ROOT="${DATA_ROOT:-$STABLEWM_HOME}"
 
-POLICY="$RUN_NAME/weights_step${STEPS}.pt"
+CKPT_LABEL="${CKPT_FILE:+${CKPT_FILE%.pt}}"; CKPT_LABEL="${CKPT_LABEL:-step$STEPS}"
+POLICY="$RUN_NAME/${CKPT_FILE:-weights_step${STEPS}.pt}"
 CKPT="$STABLEWM_HOME/checkpoints/$POLICY"
 RESULTS="$STABLEWM_HOME/$RUN_NAME/$RESULTS_FILE"
 SUMMARY="$REPO_DIR/outs/${ENV_NAME}_success.tsv"
@@ -139,7 +143,7 @@ for N in $EVAL_SETS; do
     if [ "${DRY_RUN:-0}" != 1 ]; then
         # eval.py appends one "metrics: {... 'success_rate': X ...}" line per call: average this set's chunks.
         RATE=$(grep -o "'success_rate': [0-9.]*" "$RESULTS" | tail -n "$NCHUNK" | awk '{s += $2} END {printf "%.1f", s / NR}')
-        echo "$(date) RESULT run=$RUN_NAME checkpoint=step$STEPS n=$N success=$RATE% $D_NOTE"
-        printf '%s\tstep%s\t%s\t%s\t%s\t%s\n' "$RUN_NAME" "$STEPS" "$N" "$RATE" "$(date +%F)" "$D_NOTE" >> "$SUMMARY"
+        echo "$(date) RESULT run=$RUN_NAME checkpoint=$CKPT_LABEL n=$N success=$RATE% $D_NOTE"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$RUN_NAME" "$CKPT_LABEL" "$N" "$RATE" "$(date +%F)" "$D_NOTE" >> "$SUMMARY"
     fi
 done
