@@ -34,6 +34,8 @@
 #   sbatch --export=ALL,ARMS="frame",WEIGHTS="0.03" scripts/train_epiwm_cube_rorqual.sh
 #   # held-out scoring at the three lambdas of the in-sample sweep (82 / 68 / 64 on 200 starts); runs get _ho:
 #   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.03 0.1 0.3" scripts/train_epiwm_cube_rorqual.sh
+#   # in-sample latent score with a 2-hidden-layer random MLP reservoir, at its best Cube lambda -> _mlp2 runs:
+#   sbatch --export=ALL,LATENT_DEPTH=2,WEIGHTS="0.03" scripts/train_epiwm_cube_rorqual.sh
 #   # print the commands without running anything (login node):
 #   DRY_RUN=1 bash scripts/train_epiwm_cube_rorqual.sh
 #

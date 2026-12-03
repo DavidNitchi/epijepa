@@ -41,6 +41,9 @@
 #   # held-out (cross-fitted) scoring, loss.epi.heldout=true: HELDOUT=1 adds it and tags the runs _ho, e.g. the
 #   # same four lambdas as the in-sample latent sweep (which scored 99 / 80 / 92.5 / 62.5 on 200 starts):
 #   sbatch --array=0-3 --export=ALL,HELDOUT=1,ARMS="latent",WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
+#   # deeper latent reservoir: LATENT_DEPTH=2 gives the random MLP two hidden layers instead of one
+#   # (loss.epi.latent_depth=2, latent arms only) and tags the runs _mlp2, e.g. the in-sample best (lambda 0.1):
+#   sbatch --export=ALL,LATENT_DEPTH=2,ARMS="latent",WEIGHTS="0.1" scripts/train_epiwm_rorqual.sh
 # Extra key=value overrides after the script name pass straight through to train.py, e.g.
 #   sbatch --export=ALL,RUN_TAG=detach scripts/train_epiwm_rorqual.sh loss.epi.detach_inputs=true
 # Overrides do not change the run name, and a run whose final checkpoint exists is not retrained: give such
@@ -97,7 +100,9 @@ W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGH
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
 DISTRACTOR="${DISTRACTOR:-0}"      # per-frame noise in train and eval: 28 = corner patch (px), s12 = 12 scattered cells; 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${RUN_TAG:+_$RUN_TAG}"
+LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
+D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
     frame|next|latent|latent_delta)
@@ -106,6 +111,7 @@ case "$ARM" in
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
+if [ -n "$D_TAG" ]; then ARM_ARGS+=("loss.epi.latent_depth=$LATENT_DEPTH"); fi
 
 echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS run=$RUN_NAME"
 

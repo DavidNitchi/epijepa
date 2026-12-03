@@ -28,9 +28,8 @@
 #   sbatch --array=0-1 --export=ALL,HELDOUT=1,WEIGHTS="0.1 0.3" scripts/train_epiwm_pusht_rorqual.sh
 #   # 3. the latent score with in-sample scoring (its best lambda was 0.1 on TwoRoom and 0.03 on Cube)
 #   sbatch --array=0-1 --export=ALL,WEIGHTS="0.03 0.1" scripts/train_epiwm_pusht_rorqual.sh
-#   # the in-sample latent score with a 2-hidden-layer random MLP reservoir (default is 1); the RUN_TAG keeps it
-#   # from reusing the depth-1 run's checkpoint -> run pusht_latent_s3072_w0.1_mlp2
-#   sbatch --export=ALL,WEIGHTS="0.1",RUN_TAG=mlp2 scripts/train_epiwm_pusht_rorqual.sh loss.epi.latent_depth=2
+#   # the in-sample latent score with a 2-hidden-layer random MLP reservoir (default 1) -> pusht_latent_s3072_w0.1_mlp2
+#   sbatch --export=ALL,LATENT_DEPTH=2,WEIGHTS="0.1" scripts/train_epiwm_pusht_rorqual.sh
 #   # more seeds of one setting, or our own frame-score control at the published lambda:
 #   sbatch --array=0-1 --export=ALL,HELDOUT=1,WEIGHTS="0.1",SEEDS="2 3" scripts/train_epiwm_pusht_rorqual.sh
 #   sbatch --export=ALL,ARMS="frame",WEIGHTS="0.1" scripts/train_epiwm_pusht_rorqual.sh
