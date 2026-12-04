@@ -1,4 +1,5 @@
-"""Noise distractor: part of every frame replaced by unpredictable content (a "noisy TV").
+"""Distractors. NoisePatch: part of every frame replaced by unpredictable content (a "noisy TV"), described below.
+EpisodeWood (second half of this file): the background replaced by content that is fixed within an episode.
 
 The content is redrawn independently for every frame. It is visible in the image (so anything that rewards
 keeping what is readable from the pixels is rewarded for encoding it) but carries no information about the past
@@ -24,7 +25,10 @@ if any of its pixels is redder than `RED` or it touches such a cell. In an envir
 rule protects red objects instead, which is not what one wants: use the corner layout there.
 """
 import math
+import os
+from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -39,6 +43,7 @@ class NoisePatch:
 
     def __init__(self, spec=28, grid=4):
         spec = str(spec)
+        assert not is_wood(spec), f"distractor spec {spec!r} is a static background: use EpisodeWood, not NoisePatch"
         self.scatter = spec.startswith("s")
         self.n = int(spec[1:] if self.scatter else spec)  # scatter: cells per frame; corner: side in px
         self.grid, self.spec = int(grid), spec
@@ -74,3 +79,118 @@ class NoisePatch:
 
     def __repr__(self):
         return f"NoisePatch({self.spec!r})"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Static background: content that is fixed within an episode and differs between episodes.
+#
+# The noise above is redrawn for every frame, so it cannot be predicted from the previous step and any latent
+# prediction loss pushes against encoding it. A background that stays put is the opposite case: it is perfectly
+# predictable in time (so a score of what is learnable about z_{t+1} from (z_t, a_t) rewards encoding it) yet says
+# nothing about the task. This is MotionJEPA's distractor protocol (Karmann et al., arXiv 2609.23881; planning code
+# github.com/vivoTechResearch/motionjepa, MIT licence, wood_augmentation.py), re-implemented here on raw uint8
+# frames with the same crop hash, masks and thresholds, so numbers are comparable with theirs (LeWM on Cube: 43.6%
+# with the 25-step goal). Every episode gets one 224x224 crop of a wood photograph, at an offset hashed from the
+# episode number and a seed; wherever a frame shows background, the crop is shown instead:
+#
+#   wood          background = near-white pixels (all channels >= 245): TwoRoom, Push-T
+#   wood<name>    background = pixels within 8 grey levels of <name>_static_background.npy, the per-pixel median
+#                 frame of the dataset (-1 marks pixels that never count): woodcube, woodreacher
+#
+# The mask is recomputed for every frame from the frame itself, so the agent, the objects and their shadows stay.
+# train.py applies it to the dataset frames (distractor=wood) and eval.py to the planner's observations and goal
+# image (+distractor=wood), with the same crop for both because they come from the same episode. The three asset
+# files are fetched by scripts/download_wood_assets_rorqual.sh into $STABLEWM_HOME/assets/wood (or $EPIWM_WOOD_DIR).
+
+
+def is_wood(spec):
+    return str(spec).startswith("wood")
+
+
+class EpisodeWood:
+    """Callable on raw uint8 frames, numpy or torch, channels last `[..., H, W, 3]` or first `[..., 3, H, W]`.
+
+    `episode` is one episode number for the whole array, or one per entry of the first axis.
+    """
+
+    WHITE, TOLERANCE = 245, 8   # MotionJEPA's white_threshold and background_tolerance
+
+    def __init__(self, spec="wood", seed=0, assets=None):
+        from PIL import Image
+
+        spec = str(spec)
+        assert is_wood(spec) and (spec == "wood" or spec[4:].isalnum()), f"bad distractor spec {spec!r}: use wood or wood<name> (e.g. woodcube)"
+        root = Path(assets or os.environ.get("EPIWM_WOOD_DIR") or Path(os.environ.get("STABLEWM_HOME", ".")) / "assets" / "wood")
+        hint = f"missing; run scripts/download_wood_assets_rorqual.sh on a login node (looked in {root})"
+        assert (root / "wood_texture.png").exists(), f"wood_texture.png {hint}"
+        with Image.open(root / "wood_texture.png") as im:
+            self.texture = np.asarray(im.convert("RGB"))
+        self.background = None
+        if spec != "wood":
+            path = root / f"{spec[4:]}_static_background.npy"
+            assert path.exists(), f"{path.name} {hint}"
+            self.background = np.load(path, allow_pickle=False).astype(np.int16)
+        self.spec, self.seed = spec, int(seed)
+
+    def origin(self, episode, h, w):
+        """Top-left corner of this episode's crop (MotionJEPA's hash, in 64-bit unsigned arithmetic)."""
+        m, e, s = 2**64, int(episode), self.seed
+        th, tw = self.texture.shape[:2]
+        assert th >= h and tw >= w, f"wood texture {tw}x{th} is smaller than the frame {w}x{h}"
+        x = ((e * 1103515245 + s * 12345 + 1013904223) % m) % (tw - w + 1)
+        y = ((e * 214013 + s * 2531011 + 1376312589) % m) % (th - h + 1)
+        return x, y
+
+    def mask(self, frames):
+        """Boolean `[..., H, W]`: True where a channels-last uint8 frame shows background."""
+        if self.background is None:
+            return (frames >= self.WHITE).all(-1)
+        bg, (h, w) = self.background, frames.shape[-3:-1]
+        if bg.shape[:2] != (h, w):  # nearest-neighbour resize, as upstream
+            bg = bg[np.rint(np.linspace(0, bg.shape[0] - 1, h)).astype(int)[:, None],
+                    np.rint(np.linspace(0, bg.shape[1] - 1, w)).astype(int)[None]]
+        return (bg >= 0).all(-1) & (np.abs(frames.astype(np.int16) - bg).max(-1) <= self.TOLERANCE)
+
+    def __call__(self, frames, episode):
+        is_tensor = hasattr(frames, "numpy")
+        x = frames.numpy() if is_tensor else np.asarray(frames)
+        assert x.dtype == np.uint8, f"EpisodeWood expects raw uint8 frames, got {x.dtype}"
+        first = x.shape[-1] != 3  # channels first
+        assert x.shape[-3 if first else -1] == 3, f"expected [..., H, W, 3] or [..., 3, H, W], got {x.shape}"
+        if first:
+            x = np.moveaxis(x, -3, -1)
+        h, w = x.shape[-3:-1]
+        ids = np.asarray(episode).reshape(-1)
+        assert len(ids) in (1, x.shape[0]), f"{len(ids)} episode numbers for {x.shape[0]} entries"
+        if len(ids) == 1:
+            ox, oy = self.origin(ids[0], h, w)
+            crop = self.texture[oy:oy + h, ox:ox + w]
+        else:  # one crop per entry of the first axis, broadcast over the axes in between
+            crop = np.stack([self.texture[oy:oy + h, ox:ox + w] for ox, oy in (self.origin(i, h, w) for i in ids)])
+            crop = crop.reshape(len(ids), *([1] * (x.ndim - 4)), h, w, 3)
+        out = np.where(self.mask(x)[..., None], crop, x)
+        if first:
+            out = np.moveaxis(out, -1, -3)
+        out = np.ascontiguousarray(out)
+        if is_tensor:
+            return torch.from_numpy(out)
+        return out
+
+    def __repr__(self):
+        return f"EpisodeWood({self.spec!r}, seed={self.seed})"
+
+
+class WoodFrames:
+    """Dataset-sample transform for train.py: the sample's frames get the wood crop of the sample's episode.
+
+    Goes first in the transform chain, on the raw uint8 frames, so that training sees exactly what eval.py's
+    planner sees (the same function on the simulator's raw frames). `column` is the dataset's episode-number
+    column (ep_idx or episode_idx), which train.py adds to the loaded keys.
+    """
+
+    def __init__(self, wood, column):
+        self.wood, self.column = wood, column
+
+    def __call__(self, sample):
+        sample["pixels"] = self.wood(sample["pixels"], int(sample[self.column].reshape(-1)[0]))
+        return sample

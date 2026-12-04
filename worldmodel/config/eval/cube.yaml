@@ -35,6 +35,9 @@ eval:
   eval_budget: 50
   img_size: 224
   dataset_name: ogbench/cube_single_expert
+  nontrivial: false    # [EpiWM addition] true: only starts whose goal is not already met, i.e. the cube moves by
+  goal_predicates:     # more than the simulator's 4 cm success radius between start and goal (eval.py)
+    - {key: privileged_block_0_pos, tol: 0.04}
   callables:
     # -- set state
     - method: set_state

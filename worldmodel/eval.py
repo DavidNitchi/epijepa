@@ -14,7 +14,54 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
-from distractor import NoisePatch  # [EpiWM addition]
+from distractor import EpisodeWood, NoisePatch, is_wood  # [EpiWM addition]
+
+
+class CheckedWorld(swm.World):
+    """[EpiWM addition] swm.World that, before a dataset-driven evaluation starts stepping, renders every simulator
+    at the state it was just reset to and compares the frame with the dataset frame of that state.
+
+    The planner's first observation and its goal image come from the dataset; every later observation is rendered
+    by the simulator. If the two disagree (a state column that does not restore the scene, another camera or
+    resolution, a library version that draws things differently), success drops for a reason that has nothing to
+    do with the model. `render_tol` is the largest tolerated mean absolute difference per frame, on the 0-255
+    scale (identical states differ by well under 1: GPU and software rasterisers disagree on edges); None = off.
+    """
+
+    render_tol = None
+
+    def _run(self, *args, **kwargs):
+        if self.render_tol is not None:
+            diff = []
+            for i, env in enumerate(self.envs.envs):
+                frame, stored = np.asarray(env.unwrapped.render()), np.asarray(self.infos["pixels"][i, -1])
+                assert frame.shape == stored.shape, f"render check: simulator frame {frame.shape} vs dataset frame {stored.shape}"
+                diff.append(np.abs(frame.astype(np.int16) - stored.astype(np.int16)).mean())
+            print(f"render check: simulator vs dataset start frame, mean abs difference {np.mean(diff):.2f} "
+                  f"(max {np.max(diff):.2f} over {len(diff)} episodes, tolerance {self.render_tol})", flush=True)
+            if np.max(diff) > self.render_tol:
+                raise RuntimeError("render check failed: the simulator does not reproduce the dataset's frames at the "
+                                   "start states, so its observations would not match the goal images (see CheckedWorld)")
+        return super()._run(*args, **kwargs)
+
+
+class WoodPolicy(swm.policy.WorldModelPolicy):
+    """[EpiWM addition] Planner whose observations and goal image get the static wood background (+distractor=wood*),
+    on the raw frames and with one crop per dataset episode, as train.py applies it (distractor.EpisodeWood)."""
+
+    def __init__(self, *args, wood=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.wood = wood
+
+    def _prepare_info(self, info_dict):
+        ids = info_dict.get("goal_ep_idx", info_dict.get("goal_episode_idx"))  # the goal row's episode, set by World.evaluate
+        assert ids is not None, "the wood background needs the dataset's ep_idx / episode_idx column"
+        ids = np.asarray(ids).reshape(len(ids), -1)[:, 0]
+        info_dict = dict(info_dict)
+        for k in ("pixels", "goal"):
+            info_dict[k] = self.wood(np.asarray(info_dict[k]), ids)
+        return super()._prepare_info(info_dict)
+
 
 def img_transform(cfg):
     steps = [
@@ -25,7 +72,7 @@ def img_transform(cfg):
     ]
     # [EpiWM addition] optional +distractor=<spec>: the same per-frame noise as train.py's distractor=<spec> (28 =
     # corner patch, s12 = 12 scattered cells), drawn independently for every observation and goal image.
-    if cfg.get("distractor"):
+    if cfg.get("distractor") and not is_wood(cfg.distractor):  # the wood background is applied by WoodPolicy instead
         steps.append(NoisePatch(cfg.distractor))
     transform = transforms.Compose(steps)
     return transform
@@ -69,7 +116,8 @@ def run(cfg: DictConfig):
     if chunk:
         ci, cn = (int(x) for x in str(chunk).split("/"))
         cfg.world.num_envs = len(np.array_split(np.arange(cfg.eval.num_eval), cn)[ci])
-    world = swm.World(**cfg.world, image_shape=(224, 224))
+    world = CheckedWorld(**cfg.world, image_shape=(224, 224))
+    world.render_tol = cfg.eval.get("render_check")  # [EpiWM addition] None unless the config sets it
 
     # create the transform
     transform = {
@@ -106,9 +154,13 @@ def run(cfg: DictConfig):
         model.interpolate_pos_encoding = True
         config = swm.PlanConfig(**cfg.plan_config)
         solver = hydra.utils.instantiate(cfg.solver, model=model)
-        policy = swm.policy.WorldModelPolicy(
-            solver=solver, config=config, process=process, transform=transform
-        )
+        if is_wood(cfg.get("distractor", 0)):  # [EpiWM addition]
+            policy = WoodPolicy(solver=solver, config=config, process=process, transform=transform,
+                                wood=EpisodeWood(cfg.distractor, seed=cfg.seed))
+        else:
+            policy = swm.policy.WorldModelPolicy(
+                solver=solver, config=config, process=process, transform=transform
+            )
 
     else:
         policy = swm.policy.RandomPolicy()
@@ -116,7 +168,7 @@ def run(cfg: DictConfig):
     results_path = (
         Path(swm.data.utils.get_cache_dir(), cfg.policy).parent
         if cfg.policy != "random"
-        else Path(__file__).parent
+        else Path(swm.data.utils.get_cache_dir(), "random")  # [EpiWM addition] was the code directory (videos included)
     )
 
     # sample the episodes and the starting indices
@@ -131,6 +183,21 @@ def run(cfg: DictConfig):
 
     # remove all the lines of dataset for which dataset['step_idx'] > max_start_per_row
     valid_mask = dataset.get_col_data("step_idx") <= max_start_per_row
+    # [EpiWM addition] optional eval.nontrivial=true: drop the starts whose goal is already met. With the goal only
+    # 25 steps ahead, in many windows no object moves (the arm is on its way), the simulator's success test passes
+    # at step 0 and even a random policy "succeeds": about half the time on Cube and Scene. eval.goal_predicates
+    # restates that test on dataset columns: a start is trivial when every listed column changes by at most `tol`
+    # (Euclidean norm) between the start row and the goal row.
+    if cfg.eval.get("nontrivial"):
+        off = cfg.eval.goal_offset_steps
+        met = np.ones(len(valid_mask), dtype=bool)
+        for pred in cfg.eval.goal_predicates:
+            col = np.asarray(dataset.get_col_data(pred.key), dtype=np.float64).reshape(len(valid_mask), -1)
+            change = np.full(len(col), np.inf)
+            change[:-off] = np.linalg.norm(col[off:] - col[:-off], axis=1)
+            met &= change <= pred.tol
+        print(f"nontrivial: {int((valid_mask & met).sum())} of {int(valid_mask.sum())} starts already meet their goal; dropped")
+        valid_mask &= ~met
     valid_indices = np.nonzero(valid_mask)[0]
     print(valid_mask.sum(), "valid starting points found for evaluation.")
 

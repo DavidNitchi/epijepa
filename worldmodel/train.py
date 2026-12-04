@@ -24,13 +24,18 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            untrained model, so lambda means the same with and without it; `epi_in` logs the in-sample score.
   Distractor: distractor=28 (any arm) overwrites a 28-px corner patch of every frame with random colours, and
            distractor=s12 overwrites 12 randomly placed 14-px cells with random grey levels (never on the agent),
-           both redrawn per frame (distractor.NoisePatch). Evaluate such a model with `eval.py ... +distractor=<same>`.
+           both redrawn per frame (distractor.NoisePatch). distractor=wood (TwoRoom, Push-T) and distractor=woodcube
+           (Cube) replace the background with a wood crop that is fixed within an episode and differs between
+           episodes (distractor.EpisodeWood, MotionJEPA's protocol): predictable in time, irrelevant to the task.
+           Evaluate such a model with `eval.py ... +distractor=<same>`.
 
 Settings behind the reported results (steps matter: the cosine schedule spans max_steps):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.weight=0.03 max_steps=30000  run_name=tw_epi
   python train.py data=pusht   model=epi loss.reg=epi loss.epi.weight=0.1  max_steps=60000  run_name=pusht_epi
   python train.py data=ogb     model=epi loss.reg=epi loss.epi.weight=0.03 max_steps=60000  run_name=cube_epi
   python train.py data=dmc     model=epi loss.reg=epi loss.epi.weight=0.3  max_steps=200000 run_name=reacher_epi
+Scene (OGBench Scene play data from collect.py; not one of LeWM's environments, so no published setting):
+  python train.py data=scene   model=epi loss.reg=epi loss.epi.target=latent loss.epi.weight=0.03 max_steps=60000 run_name=scene_latent
   python train.py data=pusht   model=sigreg loss.reg=sigreg max_steps=60000 run_name=pusht_sigreg   # our SIGReg control
 Dynamics variant (same settings, one extra key):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=next   loss.epi.weight=0.03 max_steps=30000 run_name=tw_epi_next
@@ -56,7 +61,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
-from distractor import NoisePatch  # noqa: E402
+from distractor import EpisodeWood, NoisePatch, WoodFrames, is_wood  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -74,12 +79,21 @@ def load_cfg(argv):
     cfg.model = OmegaConf.load(HERE / f"config/train/model/{cli.pop('model', 'sigreg')}.yaml")
     cfg.run_name, cfg.max_steps, cfg.ckpt_every, cfg.log_every = "unnamed", 60000, 10000, 200
     cfg.out_dir = "runs"
-    cfg.distractor = 0  # noise drawn on every frame (distractor.py): 28 = corner patch of 28 px, s12 = 12 scattered cells; 0 = off
+    cfg.distractor = 0  # distractor.py. Per-frame noise: 28 = corner patch of 28 px, s12 = 12 scattered cells. Static
+    #                     per-episode background: wood (white backgrounds), woodcube (Cube). 0 = off
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")
     cfg.merge_with(OmegaConf.from_dotlist([f"{k}={v}" for k, v in cli.items()]))
     return cfg
+
+
+def has_column(dataset, col):
+    try:
+        dataset.get_col_data(col)
+        return True
+    except Exception:
+        return False
 
 
 def effective_rank(z):
@@ -127,8 +141,14 @@ def main():
     if name.endswith(".lance") and not (Path(os.environ["STABLEWM_HOME"]) / "datasets" / name).exists():
         name = name.replace(".lance", ".h5")  # the HF mirror ships HDF5
     dataset = swm.data.load_dataset(name, transform=None, **dcfg)
-    transforms = [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
-    if cfg.distractor:  # last image step, so the encoder and the frame reservoir both see the patch
+    transforms = []
+    if is_wood(cfg.distractor):  # static background: first step, on the raw frames, as eval.py does (distractor.EpisodeWood)
+        ep_col = next((c for c in ("ep_idx", "episode_idx") if has_column(dataset, c)), None)
+        assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
+        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], ep_col]})
+        transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
+    transforms += [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
+    if cfg.distractor and not is_wood(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
         transforms += [spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels")]
     transforms += [get_column_normalizer(dataset, c, c) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
     dataset.transform = spt.data.transforms.Compose(*transforms)

@@ -106,4 +106,29 @@ assert (cells.sum((1, 2)) <= 12).all() and (cells.sum((1, 2)) >= 10).all(), cell
 assert not cells[:, 6:9, 3:6].any(), "cells on or next to the agent must stay clean"
 assert not torch.equal(cells[0], cells[1]), "each frame needs its own cells"
 print("noise distractor ok")
+# static background: one crop per episode, the same in every frame, the agent kept; identical in the training
+# layout (a [T, 3, H, W] sample) and the evaluation layout ([envs, 1, H, W, 3]). Synthetic texture: no assets needed.
+import tempfile  # noqa: E402
+
+import numpy as np  # noqa: E402
+from PIL import Image  # noqa: E402
+
+from distractor import EpisodeWood, WoodFrames, is_wood  # noqa: E402
+
+with tempfile.TemporaryDirectory() as d:
+    Image.fromarray(np.random.default_rng(0).integers(0, 200, (300, 400, 3), dtype=np.uint8)).save(f"{d}/wood_texture.png")
+    wood = EpisodeWood("wood", seed=0, assets=d)
+    frames = torch.full((4, 3, 224, 224), 255, dtype=torch.uint8)   # a white room ...
+    frames[:, :, 100:120, 100:120] = 7                              # ... with a dark agent
+    a, b = wood(frames, 3), wood(frames, 4)
+    assert a.dtype == torch.uint8 and a.shape == frames.shape and (frames[:, :, 0, 0] == 255).all(), "input must not be modified"
+    assert torch.equal(a[:, :, 100:120, 100:120], frames[:, :, 100:120, 100:120]), "the agent must be kept"
+    assert (a[:, :, :100] != 255).any(), "the background must be replaced"
+    assert torch.equal(a[0], a[3]) and not torch.equal(a[0], b[0]), "one crop per episode, another for another episode"
+    sample = WoodFrames(wood, "ep_idx")({"pixels": frames.clone(), "ep_idx": torch.tensor([3, 3, 3, 3])})
+    assert torch.equal(sample["pixels"], a)
+    env = wood(frames.permute(0, 2, 3, 1).numpy()[:2, None], [3, 4])
+    assert (env[0, 0] == a[0].permute(1, 2, 0).numpy()).all() and (env[1, 0] == b[0].permute(1, 2, 0).numpy()).all()
+assert is_wood(train.load_cfg(base + ["distractor=woodcube"]).distractor) and not is_wood(train.load_cfg(base + ["distractor=s12"]).distractor)
+print("static background ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

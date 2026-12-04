@@ -53,10 +53,17 @@
 #   # agent). Runs are tagged _noise28 / _noises12. The four-arm comparison is one command:
 #   #   [DISTRACTOR=s12] bash scripts/launch_distractor_tworoom.sh
 #   sbatch --array=0-1 --export=ALL,DISTRACTOR=28,ARMS="sigreg frame" scripts/train_epiwm_rorqual.sh
+#   # static background, in training and in the evaluation that follows: DISTRACTOR=wood (TwoRoom, Push-T) or
+#   # DISTRACTOR=woodcube (Cube) shows one wood crop per episode wherever a frame shows background, the same
+#   # in every frame of the episode (worldmodel/distractor.py, EpisodeWood). Runs are tagged _noisewood /
+#   # _noisewoodcube. Needs scripts/download_wood_assets_rorqual.sh once; the comparison of all arms is
+#   #   bash scripts/launch_static_background.sh
+#   sbatch --array=0-1 --export=ALL,DISTRACTOR=wood,ARMS="sigreg latent",WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
-# (tworoom: 30k steps, runs tw_*; cube and pusht: 60k steps, runs cube_* and pusht_*). For Cube and Push-T use
-# the wrappers, which carry the right job name and resources: scripts/train_epiwm_{cube,pusht}_rorqual.sh.
+# (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
+# wrappers, which carry the right job name and resources: scripts/train_epiwm_{cube,pusht,scene}_rorqual.sh.
+# Scene has no released dataset: scripts/collect_scene_rorqual.sh records it first.
 #
 # Budget: the repo reports ~5 h for TwoRoom's 30k steps on a GPU shared four ways; a dedicated H100 should be
 # well under that, but it has not been timed here. train.py logs `it_s` every 200 steps: after a minute,
@@ -76,7 +83,8 @@ case "$ENV_NAME" in
     tworoom) DATA_CFG=tworoom; H5_REL="tworoom.h5";                    PREFIX=tw;   DEFAULT_STEPS=30000 ;;
     cube)    DATA_CFG=ogb;     H5_REL="ogbench/cube_single_expert.h5"; PREFIX=cube; DEFAULT_STEPS=60000 ;;
     pusht)   DATA_CFG=pusht;   H5_REL="pusht_expert_train.h5";         PREFIX=pusht; DEFAULT_STEPS=60000 ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht)"; exit 1 ;;
+    scene)   DATA_CFG=scene;   H5_REL="ogbench/scene_play.h5";         PREFIX=scene; DEFAULT_STEPS=60000 ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene)"; exit 1 ;;
 esac
 
 # --- grid: task -> (arm, lambda, seed), arm-major then lambda ------------------
@@ -98,7 +106,8 @@ WEIGHT=${WEIGHTS[$(((IDX / ${#SEEDS[@]}) % ${#WEIGHTS[@]}))]}
 SEED=${SEEDS[$((IDX % ${#SEEDS[@]}))]}
 W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGHT"; fi
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
-DISTRACTOR="${DISTRACTOR:-0}"      # per-frame noise in train and eval: 28 = corner patch (px), s12 = 12 scattered cells; 0 = off
+DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = corner patch (px), s12 = 12 scattered cells.
+                                   # Static per-episode background: wood (TwoRoom, Push-T), woodcube (Cube). 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
 D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
@@ -155,7 +164,15 @@ fi
 H5_NAME="$H5_REL"
 SRC_H5="$STABLEWM_HOME/datasets/$H5_NAME"
 if [ ! -s "$SRC_H5" ]; then
-    echo "ERROR: $SRC_H5 not found. Run 'bash scripts/download_lewm_data_rorqual.sh $ENV_NAME' on a login node first."
+    if [ "$ENV_NAME" = scene ]; then
+        echo "ERROR: $SRC_H5 not found. Scene has no released dataset: record it with scripts/collect_scene_rorqual.sh first."
+    else
+        echo "ERROR: $SRC_H5 not found. Run 'bash scripts/download_lewm_data_rorqual.sh $ENV_NAME' on a login node first."
+    fi
+    exit 1
+fi
+if [[ "$DISTRACTOR" == wood* ]] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/assets/wood}/wood_texture.png" ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR needs the wood assets. Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
 export DATA_ROOT="$STABLEWM_HOME"    # root holding datasets/<file>; the eval script reads it too

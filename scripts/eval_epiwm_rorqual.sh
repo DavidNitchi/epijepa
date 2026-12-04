@@ -26,8 +26,17 @@
 #   sbatch --export=ALL,RUN_NAME=released_lewm_tworoom,CKPT_FILE=weights.pt scripts/eval_epiwm_rorqual.sh
 #   # only check that the environment builds and renders on a GPU node (no checkpoint needed):
 #   sbatch --time=0:10:00 --export=ALL,ENV_NAME=cube,PREFLIGHT_ONLY=1 scripts/eval_epiwm_rorqual.sh
+#   # the floor: a random policy through the same evaluator (no checkpoint; recorded as run <prefix>_random)
+#   sbatch --time=1:00:00 --export=ALL,ENV_NAME=scene,RUN_NAME=random scripts/eval_epiwm_rorqual.sh
 #
-# ENV_NAME: tworoom (default), cube or pusht. EVAL_SETS are the repo's evaluation sets: 50 ("paper-50") and 200. A set
+# NONTRIVIAL_SETS (default "200" for cube and scene, none otherwise) are evaluated as well, with
+# eval.nontrivial=true: the same sampler restricted to starts whose goal is not already met at the start.
+# Under the protocol above many starts are: the cube does not leave the 4 cm success radius within the 25 steps
+# in 38% of the starts of the first 12 episodes of LeWM's Cube file, which is why a random policy scores near
+# 50% on Cube (48% in the LeWM paper). On these sets it scores near 0, so they separate models better.
+# They are reported on their own lines (RESULT ... starts=nontrivial) and never mixed with the standard sets.
+#
+# ENV_NAME: tworoom (default), cube, pusht or scene. EVAL_SETS are the repo's evaluation sets: 50 ("paper-50") and 200. A set
 # larger than the environment's parallel limit (TwoRoom and Push-T 200, Cube 50: the repo chunks Cube for host RAM) is
 # split into chunks of 50 starts with +eval_chunk=i/n, exactly as the repo does (pooling the chunks reproduces
 # the unchunked start set), and the chunk success rates are averaged.
@@ -50,18 +59,22 @@ set -eo pipefail
 ENV_NAME="${ENV_NAME:-tworoom}"
 case "$ENV_NAME" in
     tworoom) EVAL_CFG=tworoom.yaml; RESULTS_FILE=tworoom_results.txt;  H5_REL="tworoom.h5"
-             DEFAULT_STEPS=30000; DEFAULT_PARALLEL=200 ;;
+             DEFAULT_STEPS=30000; DEFAULT_PARALLEL=200; PREFIX=tw;    DEFAULT_NONTRIVIAL="" ;;
     cube)    EVAL_CFG=cube.yaml;    RESULTS_FILE=ogb_cube_results.txt; H5_REL="ogbench/cube_single_expert.h5"
-             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50 ;;
+             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50;  PREFIX=cube;  DEFAULT_NONTRIVIAL="200" ;;
     pusht)   EVAL_CFG=pusht.yaml;   RESULTS_FILE=pusht_results.txt;    H5_REL="pusht_expert_train.h5"
-             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=200 ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht)"; exit 1 ;;
+             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=200; PREFIX=pusht; DEFAULT_NONTRIVIAL="" ;;
+    scene)   EVAL_CFG=scene.yaml;   RESULTS_FILE=ogb_scene_results.txt; H5_REL="ogbench/scene_play.h5"
+             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50;  PREFIX=scene; DEFAULT_NONTRIVIAL="200" ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene)"; exit 1 ;;
 esac
 STEPS="${STEPS:-$DEFAULT_STEPS}"
 EVAL_SETS="${EVAL_SETS:-50 200}"
+NONTRIVIAL_SETS="${NONTRIVIAL_SETS-$DEFAULT_NONTRIVIAL}"   # extra sets with eval.nontrivial=true; NONTRIVIAL_SETS="" for none
 CHUNK=50                             # starts per chunk for sets larger than MAX_PARALLEL
 MAX_PARALLEL="${MAX_PARALLEL:-$DEFAULT_PARALLEL}"
-DISTRACTOR="${DISTRACTOR:-0}"        # noise on observation and goal images: 28 = corner patch, s12 = scattered cells; 0 = off
+DISTRACTOR="${DISTRACTOR:-0}"        # on observation and goal images: 28 = corner patch, s12 = scattered cells (per-frame
+                                     # noise); wood / woodcube = static per-episode background; 0 = off
 EXTRA_ARGS=(); D_NOTE=""
 if [ "$DISTRACTOR" != 0 ]; then EXTRA_ARGS=("+distractor=$DISTRACTOR"); D_NOTE="distractor=$DISTRACTOR"; fi
 
@@ -114,7 +127,7 @@ if [ "${DRY_RUN:-0}" != 1 ]; then
 fi
 if [ "${PREFLIGHT_ONLY:-0}" = 1 ]; then exit 0; fi
 
-RUN_NAME="${RUN_NAME:?set RUN_NAME, e.g. --export=ALL,RUN_NAME=tw_latent_s3072_w0.1}"
+RUN_NAME="${RUN_NAME:?set RUN_NAME, e.g. --export=ALL,RUN_NAME=tw_latent_s3072_w0.1 (or RUN_NAME=random)}"
 # Dataset root (holds datasets/<file>). The training script exports the node-local copy; on its own the
 # evaluation reads only a few hundred rows plus the action column, so $SCRATCH is fine.
 DATA_ROOT="${DATA_ROOT:-$STABLEWM_HOME}"
@@ -124,26 +137,33 @@ POLICY="$RUN_NAME/${CKPT_FILE:-weights_step${STEPS}.pt}"
 CKPT="$STABLEWM_HOME/checkpoints/$POLICY"
 RESULTS="$STABLEWM_HOME/$RUN_NAME/$RESULTS_FILE"
 SUMMARY="$REPO_DIR/outs/${ENV_NAME}_success.tsv"
+if [ "$RUN_NAME" = random ]; then   # the floor: eval.py's random policy, no checkpoint; summarised as <prefix>_random
+    POLICY=random; CKPT=""; RUN_NAME="${PREFIX}_random"; RESULTS="$STABLEWM_HOME/random/$RESULTS_FILE"
+fi
 if [ "${DRY_RUN:-0}" != 1 ]; then
-    [ -s "$CKPT" ] || { echo "ERROR: checkpoint $CKPT not found."; exit 1; }
+    [ -z "$CKPT" ] || [ -s "$CKPT" ] || { echo "ERROR: checkpoint $CKPT not found."; exit 1; }
     [ -s "$DATA_ROOT/datasets/$H5_REL" ] || { echo "ERROR: $DATA_ROOT/datasets/$H5_REL not found."; exit 1; }
 fi
 mkdir -p "$REPO_DIR/outs"
 HYDRA_DIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/hydra_${RUN_NAME}_$$"   # keep hydra's per-run dirs out of the repo
 
-for N in $EVAL_SETS; do
+evaluate_set() {  # evaluate_set <number of starts> <standard|nontrivial>
+    local N="$1" KIND="$2" S_ARG=() S_NOTE=""
+    if [ "$KIND" = nontrivial ]; then S_ARG=("eval.nontrivial=true"); S_NOTE="starts=nontrivial"; fi
     if [ "$N" -le "$MAX_PARALLEL" ]; then NCHUNK=1; else NCHUNK=$(( (N + CHUNK - 1) / CHUNK )); fi
-    echo "$(date) evaluating $POLICY on $N starts ($NCHUNK chunk(s)) $D_NOTE"
+    echo "$(date) evaluating $POLICY on $N starts ($NCHUNK chunk(s)) $D_NOTE $S_NOTE"
     for (( i = 0; i < NCHUNK; i++ )); do
         CHUNK_ARG=()
         if [ "$NCHUNK" -gt 1 ]; then CHUNK_ARG=("+eval_chunk=$i/$NCHUNK"); fi
         run python eval.py "--config-name=$EVAL_CFG" "policy=$POLICY" "eval.num_eval=$N" \
-            "cache_dir=$DATA_ROOT" "hydra.run.dir=$HYDRA_DIR/n${N}_$i" "${CHUNK_ARG[@]}" "${EXTRA_ARGS[@]}"
+            "cache_dir=$DATA_ROOT" "hydra.run.dir=$HYDRA_DIR/n${N}_${KIND}_$i" "${CHUNK_ARG[@]}" "${EXTRA_ARGS[@]}" "${S_ARG[@]}"
     done
     if [ "${DRY_RUN:-0}" != 1 ]; then
         # eval.py appends one "metrics: {... 'success_rate': X ...}" line per call: average this set's chunks.
         RATE=$(grep -o "'success_rate': [0-9.]*" "$RESULTS" | tail -n "$NCHUNK" | awk '{s += $2} END {printf "%.1f", s / NR}')
-        echo "$(date) RESULT run=$RUN_NAME checkpoint=$CKPT_LABEL n=$N success=$RATE% $D_NOTE"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$RUN_NAME" "$CKPT_LABEL" "$N" "$RATE" "$(date +%F)" "$D_NOTE" >> "$SUMMARY"
+        echo "$(date) RESULT run=$RUN_NAME checkpoint=$CKPT_LABEL n=$N success=$RATE% $D_NOTE $S_NOTE"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$RUN_NAME" "$CKPT_LABEL" "$N" "$RATE" "$(date +%F)" "$D_NOTE" "$S_NOTE" >> "$SUMMARY"
     fi
-done
+}
+for N in $EVAL_SETS; do evaluate_set "$N" standard; done
+for N in $NONTRIVIAL_SETS; do evaluate_set "$N" nontrivial; done

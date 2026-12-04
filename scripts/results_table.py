@@ -2,12 +2,15 @@
 """Planning-success table across regularisers (frame / latent / sigreg ...) and environments, from the logs.
 
 Sources, merged and de-duplicated (every evaluation prints a RESULT line in its log and appends a row to the TSV):
-  * `RESULT run=<run> checkpoint=step<N> n=<n> success=<x>% [distractor=<d>]` lines in any SLURM log
+  * `RESULT run=<run> checkpoint=step<N> n=<n> success=<x>% [distractor=<d>] [starts=nontrivial]` lines in any SLURM log
     (training logs outs/epiwm-*.out, stand-alone evaluation logs outs/epiwm-eval-*.out, or logs kept elsewhere,
     e.g. the timed-out tasks epiwm-tworoom-28279126_{0,1}.out: pass them as extra arguments)
-  * outs/<env>_success.tsv  (run, checkpoint, n, success, date, [distractor=<d>])
+  * outs/<env>_success.tsv  (run, checkpoint, n, success, date, [distractor=<d>], [starts=nontrivial])
 For each (run, n) the latest checkpoint wins (then the last record read). Rows are methods, columns are
 conditions (environment + training noise), each cell is the mean +- std over seeds, with the seed count.
+Evaluations on non-trivial starts (starts=nontrivial: only starts whose goal is not already met, see
+scripts/eval_epiwm_rorqual.sh) are a condition of their own, "<condition> [nontrivial]", never pooled with the
+standard sets. The random-policy floor (run <prefix>_random) appears as the method "random policy".
 
 Run from the repo root (stdlib only, any python >= 3.8):
   python3 scripts/results_table.py                                   # everything found, n=50 and n=200
@@ -17,7 +20,8 @@ Run from the repo root (stdlib only, any python >= 3.8):
   python3 scripts/results_table.py outs/*.out path/to/epiwm-tworoom-28279126_*.out   # explicit logs
 
 Run names (scripts/train_epiwm_rorqual.sh): <prefix>_<arm>_s<seed>[_w<lambda>][_ho][_noise<d>][_<tag>]
-  prefix tw -> tworoom, cube -> cube, pusht -> pusht; lambda defaults to 0.03 for the epi arms (sigreg has none).
+  prefix tw -> tworoom, cube -> cube, pusht -> pusht, scene -> scene; lambda defaults to 0.03 for the epi arms
+  (sigreg has none). <d> is the distractor spec: 28, s12 (per-frame noise), wood, woodcube (static background).
   Runs with an extra _<tag> (e.g. _smoke) are dropped unless --keep-tagged.
 """
 from __future__ import annotations
@@ -32,19 +36,20 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-ENV_OF_PREFIX = {"tw": "tworoom", "cube": "cube", "pusht": "pusht"}
-FINAL_STEPS = {"tworoom": 30000, "cube": 60000, "pusht": 60000}
+ENV_OF_PREFIX = {"tw": "tworoom", "cube": "cube", "pusht": "pusht", "scene": "scene"}
+FINAL_STEPS = {"tworoom": 30000, "cube": 60000, "pusht": 60000, "scene": 60000}
 ARMS = ("latent_delta", "latent", "frame", "next", "sigreg")  # latent_delta before latent for the regex
 DEFAULT_LAMBDA = "0.03"
 
 RUN_RE = re.compile(
-    r"^(?P<prefix>tw|cube|pusht)_(?P<arm>" + "|".join(ARMS) + r")_s(?P<seed>\d+)"
+    r"^(?P<prefix>tw|cube|pusht|scene)_(?P<arm>" + "|".join(ARMS) + r")_s(?P<seed>\d+)"
     r"(?:_w(?P<lam>[0-9.eE+-]+?))?(?P<ho>_ho)?(?:_noise(?P<noise>[A-Za-z0-9]+))?(?:_(?P<tag>.+))?$"
 )
 RESULT_RE = re.compile(
     r"RESULT run=(?P<run>\S+) checkpoint=(?P<ckpt>\S+) n=(?P<n>\d+) success=(?P<succ>[0-9.]+)%"
-    r"(?:\s+distractor=(?P<dist>\S+))?"
+    r"(?:[ \t]+distractor=(?P<dist>\S+))?(?:[ \t]+starts=(?P<starts>\S+))?"
 )
+RANDOM_RE = re.compile(r"^(?P<prefix>tw|cube|pusht|scene)_random$")  # the random-policy floor
 
 
 def ckpt_step(label: str) -> int:
@@ -68,8 +73,9 @@ def read_records(paths: list[str]) -> tuple[list[dict], list[str]]:
             f = line.split("\t")
             if len(f) < 4 or not f[2].isdigit():
                 continue
-            dist = f[5].split("=", 1)[1] if len(f) > 5 and f[5].startswith("distractor=") else None
-            recs.append(dict(run=f[0], ckpt=f[1], n=int(f[2]), succ=float(f[3]), dist=dist, src=p))
+            notes = dict(x.split("=", 1) for x in f[5:] if "=" in x)
+            recs.append(dict(run=f[0], ckpt=f[1], n=int(f[2]), succ=float(f[3]), dist=notes.get("distractor"),
+                             starts=notes.get("starts"), src=p))
     for p in logs:
         try:
             text = Path(p).read_text(errors="replace")
@@ -79,11 +85,17 @@ def read_records(paths: list[str]) -> tuple[list[dict], list[str]]:
         read.append(p)
         for m in RESULT_RE.finditer(text):
             recs.append(dict(run=m["run"], ckpt=m["ckpt"], n=int(m["n"]), succ=float(m["succ"]),
-                             dist=m["dist"], src=p))
+                             dist=m["dist"], starts=m["starts"], src=p))
     return recs, read
 
 
-def describe(run: str, eval_dist: str | None) -> dict | None:
+def describe(run: str, eval_dist: str | None, starts: str | None = None) -> dict | None:
+    hard = " [nontrivial]" if starts == "nontrivial" else ""
+    m = RANDOM_RE.match(run)
+    if m:  # no checkpoint, no seed, no training condition: its column is the evaluation's
+        env = ENV_OF_PREFIX[m["prefix"]]
+        cond = env + (f"_noise{eval_dist}" if eval_dist else "") + hard
+        return dict(env=env, cond=cond, arm="random", lam=None, ho=False, seed=0, tag=None, method="random policy")
     m = RUN_RE.match(run)
     if not m:
         return None
@@ -94,6 +106,7 @@ def describe(run: str, eval_dist: str | None) -> dict | None:
     cond = env + (f"_noise{m['noise']}" if m["noise"] else "")
     if eval_dist and eval_dist != m["noise"]:  # e.g. trained clean, evaluated with noise
         cond += f" (eval noise{eval_dist})"
+    cond += hard
     method = arm if lam is None else f"{arm} λ={lam}" + (" held-out" if ho else "")
     return dict(env=env, cond=cond, arm=arm, lam=lam, ho=ho, seed=int(m["seed"]), tag=m["tag"], method=method)
 
@@ -130,10 +143,10 @@ def main() -> None:
     recs, read = read_records(paths)
     print(f"# read {len(read)} files, {len(recs)} evaluation records", file=sys.stderr)
 
-    # latest checkpoint per (run, n, eval distractor); later records win ties
+    # latest checkpoint per (run, n, eval distractor, kind of starts); later records win ties
     best: dict[tuple, dict] = {}
     for r in recs:
-        k = (r["run"], r["n"], r["dist"])
+        k = (r["run"], r["n"], r["dist"], r.get("starts"))
         if k not in best or ckpt_step(r["ckpt"]) >= ckpt_step(best[k]["ckpt"]):
             best[k] = r
 
@@ -147,8 +160,8 @@ def main() -> None:
 
     cells: dict[tuple, dict[str, list]] = defaultdict(lambda: defaultdict(list))  # (method, cond) -> n -> [(seed, succ, *)]
     unparsed, kept = set(), []
-    for (run, n, dist), r in sorted(best.items()):
-        d = describe(run, dist)
+    for (run, n, dist, starts), r in sorted(best.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
+        d = describe(run, dist, starts)
         if d is None:
             unparsed.add(run)
             continue
@@ -168,7 +181,7 @@ def main() -> None:
             continue
         if n not in a.n:
             continue
-        final = ckpt_step(r["ckpt"]) == FINAL_STEPS[d["env"]]
+        final = d["arm"] == "random" or ckpt_step(r["ckpt"]) == FINAL_STEPS[d["env"]]
         if not final and not a.any_ckpt:
             print(f"# skipped {run} n={n}: latest evaluated checkpoint is {r['ckpt']} (use --any-ckpt)",
                   file=sys.stderr)
@@ -188,7 +201,7 @@ def main() -> None:
     if not cells:
         sys.exit("no runs match the filters")
 
-    arm_order = {arm: i for i, arm in enumerate(("frame", "latent", "latent_delta", "next", "sigreg"))}
+    arm_order = {arm: i for i, arm in enumerate(("frame", "latent", "latent_delta", "next", "sigreg", "random"))}
     def method_key(m: str):
         arm = m.split(" ")[0]
         lam = re.search(r"λ=([0-9.eE+-]+)", m)
