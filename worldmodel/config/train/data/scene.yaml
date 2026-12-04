@@ -1,0 +1,15 @@
+# OGBench Scene play data collected with worldmodel/collect.py (`python collect.py scene`): one cube, a drawer, a
+# window and two lock buttons; 5-d actions as Cube. Same loading recipe as data/ogb.yaml.
+dataset:
+  name: ogbench/scene_play.h5
+  num_steps: ${eval:'${num_preds} + ${history_size}'}
+  frameskip: 5
+  keys_to_load:
+    - pixels
+    - action
+    - observation
+  keys_to_cache:
+    - action
+    - observation
+  keys_to_merge:
+    proprio: proprio
