@@ -46,6 +46,7 @@ loss:
                        #   next         random CNN features of x_{t+1}   -> z_t
                        #   latent       random MLP features of (z_t,a_t) -> z_{t+1}      (latent dynamics)
                        #   latent_delta random MLP features of (z_t,a_t) -> z_{t+1}-z_t
+                       #   latent_skip  random MLP features of (z_t,a_t) -> z_{t+1}-z_{t-1}  (static content cancels)
     detach_inputs: false   # latent targets only: true = no gradient through the (z_t, a_t) features
     latent_depth: 1    # latent targets only: hidden layers in the random MLP reservoir (1 = in -> 512 -> out)
     heldout: false     # true = cross-fitted score: fit the readout on each half of the batch's windows and count

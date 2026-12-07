@@ -18,6 +18,12 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            (z_t, a_t) onto z_{t+1} (epiplexity.latent_dynamics_epiplexity; a_t is the normalised action block the
            predictor sees). No pixels enter the score. target=latent_delta scores z_{t+1} - z_t instead, and
            loss.epi.detach_inputs=true stops the gradient through the (z_t, a_t) features.
+  Epi-skip: loss.epi.target=latent_skip. The same features of (z_t, a_t), scored on the change ACROSS the input
+           frame, z_{t+1} - z_{t-1}. Whatever is identical in the two outer frames (a static background, a resting
+           object) cancels in the target exactly, however it is mixed into the latent dimensions, so it earns
+           nothing. Unlike latent_delta the subtracted frame is not the input, so the target holds no copy of
+           the input: per-frame noise in it is unpredictable from z_t and earns ~0 under heldout=true. The first
+           frame of a window has no predecessor, so the score sees B*(T-2) rows (256 at the default sizes).
   Held-out: loss.epi.heldout=true (any target) trains on the cross-fitted score (epiplexity.heldout_score): the
            readout is fitted on each half of the batch's windows and only structure both fits agree on counts,
            so unpredictable embeddings earn ~0 instead of most of the score. S0 stays the in-sample score of the
@@ -28,6 +34,12 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            (Cube) replace the background with a wood crop that is fixed within an episode and differs between
            episodes (distractor.EpisodeWood, MotionJEPA's protocol): predictable in time, irrelevant to the task.
            Evaluate such a model with `eval.py ... +distractor=<same>`.
+  Stale noise: stale_noise=0.5 (any arm; a training augmentation, never applied in evaluation). On each frame, with
+           that probability, every 14-px cell showing only what stayed put through the sample's window is filled
+           with random grey, redrawn per frame (distractor.StaleNoise). Static content then comes and goes
+           unpredictably from frame to frame, which the prediction loss and the latent score both push against,
+           while whatever moved stays visible. stale_cells=0.3 noises that fraction of the unchanged cells instead
+           of all of them. Evaluate with the model's distractor only (e.g. +distractor=wood); there is no eval key.
 
 Settings behind the reported results (steps matter: the cosine schedule spans max_steps):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.weight=0.03 max_steps=30000  run_name=tw_epi
@@ -40,6 +52,9 @@ Scene (OGBench Scene play data from collect.py; not one of LeWM's environments, 
 Dynamics variant (same settings, one extra key):
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=next   loss.epi.weight=0.03 max_steps=30000 run_name=tw_epi_next
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent loss.epi.weight=0.03 max_steps=30000 run_name=tw_epi_latent
+Static background (wood), the two fixes under test, each on its own:
+  python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_skip loss.epi.weight=0.1 distractor=wood max_steps=30000 run_name=tw_skip_wood
+  python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent      loss.epi.weight=0.1 distractor=wood stale_noise=0.5 max_steps=30000 run_name=tw_latent_wood_stale
 Any config key can be overridden with key=value (e.g. seed=2, num_workers=4).
 """
 import json
@@ -61,7 +76,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
-from distractor import EpisodeWood, NoisePatch, WoodFrames, is_wood  # noqa: E402
+from distractor import EpisodeWood, NoisePatch, StaleNoise, WoodFrames, is_wood  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -81,6 +96,9 @@ def load_cfg(argv):
     cfg.out_dir = "runs"
     cfg.distractor = 0  # distractor.py. Per-frame noise: 28 = corner patch of 28 px, s12 = 12 scattered cells. Static
     #                     per-episode background: wood (white backgrounds), woodcube (Cube). 0 = off
+    cfg.stale_noise = 0  # training augmentation (distractor.StaleNoise): probability, per frame, of filling the cells that
+    #                      did not change within the window with random grey. 0 = off. Not applied in evaluation
+    cfg.stale_cells = 1.0  # ... and the fraction of those cells that is filled on such a frame
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")
@@ -102,7 +120,7 @@ def effective_rank(z):
     return float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
 
 
-TARGETS = ("frame", "next", "latent", "latent_delta")
+TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip")
 
 
 def reg_rows(emb, pixels, action, target):
@@ -111,6 +129,7 @@ def reg_rows(emb, pixels, action, target):
     frame:        (z_t, x_t)             every frame with its own embedding (EpiWM), N = B*T
     next:         (z_t, x_{t+1})         N = B*(T-1)
     latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta scores z_{t+1} - z_t instead
+    latent_skip:  (z_t, a_t, z_{t+1} - z_{t-1})   N = B*(T-2): input frames t = 1 .. T-2
     Pairs never cross a window: slice on the time axis BEFORE flattening.
     """
     def flat(t):
@@ -120,6 +139,9 @@ def reg_rows(emb, pixels, action, target):
         return flat(emb), flat(pixels)
     if target == "next":
         return flat(emb[:, :-1]), flat(pixels[:, 1:])
+    if target == "latent_skip":  # the frame before the input is subtracted, never the input itself
+        assert emb.shape[1] >= 3, "latent_skip needs windows of at least 3 frames"
+        return flat(emb[:, 1:-1]), flat(action[:, 1:-1]), flat(emb[:, 2:] - emb[:, :-2])
     z, z_next = emb[:, :-1], emb[:, 1:]
     return flat(z), flat(action[:, :-1]), flat(z_next - z if target == "latent_delta" else z_next)
 
@@ -147,6 +169,8 @@ def main():
         assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
         dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], ep_col]})
         transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
+    if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
+        transforms += [StaleNoise(cfg.stale_noise, cfg.stale_cells)]
     transforms += [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
     if cfg.distractor and not is_wood(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
         transforms += [spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels")]
@@ -185,7 +209,7 @@ def main():
     out_dir = Path(cfg.out_dir) / cfg.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
     OmegaConf.save(cfg, out_dir / "config.yaml")
-    print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} steps={T} train={len(train_set)} val={len(val_set)} "
+    print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} stale_noise={cfg.stale_noise} steps={T} train={len(train_set)} val={len(val_set)} "
           f"params={sum(p.numel() for p in model.parameters()) / 1e6:.1f}M", flush=True)
 
     def forward(batch):

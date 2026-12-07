@@ -1,5 +1,6 @@
 """Distractors. NoisePatch: part of every frame replaced by unpredictable content (a "noisy TV"), described below.
 EpisodeWood (second half of this file): the background replaced by content that is fixed within an episode.
+StaleNoise (end of this file) is not a distractor but a training augmentation against the second kind.
 
 The content is redrawn independently for every frame. It is visible in the image (so anything that rewards
 keeping what is readable from the pixels is rewarded for encoding it) but carries no information about the past
@@ -194,3 +195,80 @@ class WoodFrames:
     def __call__(self, sample):
         sample["pixels"] = self.wood(sample["pixels"], int(sample[self.column].reshape(-1)[0]))
         return sample
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Stale noise: a TRAINING AUGMENTATION against static content (evaluation never applies it).
+#
+# The latent-dynamics score pays for anything in z_{t+1} that is predictable from (z_t, a_t), and nothing is more
+# predictable than content that never changes, so a static background outbids the state (see EpisodeWood above).
+# Per-frame noise is the opposite: neither the prediction loss nor the score has any use for it. This transform
+# turns the first kind into the second. Within one training sample (a window of T frames of one episode) a pixel
+# of a frame is "static" if it shows what that pixel shows most often in the window (StaleNoise.static). On each
+# frame, independently, with probability `p`, every static pixel is overwritten by a noise field: one random grey
+# level per 14-px cell, redrawn for every frame, as in NoisePatch's scatter layout. The other pixels (whatever
+# moved, where it is NOW) are kept.
+#
+#   * Whole frames, not a share of cells, by default (`cells=1`): one visible corner of a wood crop is enough to
+#     tell which crop it is, so hiding cells independently would leave the background's identity readable on
+#     every frame. `cells<1` hides that fraction of the 14-px cells instead, for comparison.
+#   * With p < 1 the model still sees clean frames, which is what it gets at evaluation. On the others the static
+#     content is gone, so anything the encoder keeps about it cannot be predicted across the two kinds of frame.
+#   * "Static" means static within the window (T frames at the dataset's frameskip), not irrelevant: an object at
+#     rest is hidden exactly like the background (in the released Cube data the cube does not move in 39% of the
+#     4-frame windows). That is the price of deciding from the pixels alone.
+#   * A uniformly coloured object that covers a pixel in exactly half of the frames cannot be told from the
+#     background there; such pixels are noised in every frame (a small bite out of the object where its positions
+#     overlap). Shaded objects, such as TwoRoom's agent, do not have this problem.
+
+
+class StaleNoise:
+    """Dataset-sample transform for train.py: raw uint8 frames of one window, `[T, H, W, 3]` or `[T, 3, H, W]`,
+    numpy or torch. Goes after WoodFrames and before the image preprocessor."""
+
+    TOL = 8   # grey levels; the same tolerance EpisodeWood uses for "shows the background"
+
+    def __init__(self, p=0.5, cells=1.0, tol=TOL, key="pixels"):
+        self.p, self.cells, self.tol, self.key = float(p), float(cells), int(tol), key
+        assert 0 < self.p <= 1, f"stale_noise is a probability per frame in (0, 1], got {p}"
+        assert 0 < self.cells <= 1, f"stale_cells is a fraction of the cells in (0, 1], got {cells}"
+
+    def static(self, x):
+        """Boolean `[T, H, W]` for channels-last uint8 frames: True where a frame shows what the pixel usually shows.
+
+        Two frames agree at a pixel if all channels are within `tol`. A frame is static at a pixel if at least one
+        other frame agrees with it there and no frame has more agreeing frames. So a pixel the agent crosses in
+        two of four frames is static in the two background frames (which agree with each other) and not in the two
+        agent frames (which show different parts of the agent), and nothing about where the agent was or will be
+        is left visible on a noised frame. A per-pixel median fails exactly there and leaves a trail.
+        """
+        v = x.astype(np.int16)
+        agree = (np.abs(v[:, None] - v[None]).max(-1) <= self.tol)   # [T, T, H, W], True on the diagonal
+        support = agree.sum(1)                                       # frames agreeing with frame t, itself included
+        return (support >= 2) & (support == support.max(0))
+
+    def __call__(self, sample):
+        frames = sample[self.key]
+        is_tensor = hasattr(frames, "numpy")
+        x = frames.numpy() if is_tensor else np.asarray(frames)
+        assert x.dtype == np.uint8 and x.ndim == 4, f"StaleNoise expects raw uint8 frames [T, ...], got {x.dtype} {x.shape}"
+        first = x.shape[-1] != 3  # channels first
+        if first:
+            x = np.moveaxis(x, 1, -1)
+        t, h, w = x.shape[:3]
+        gh, gw = -(-h // CELL), -(-w // CELL)
+        # global torch RNG, as in NoisePatch: DataLoader workers are seeded differently by PyTorch
+        hide = (torch.rand(t) < self.p).numpy()                                    # which frames are noised
+        chosen = (torch.rand(t, gh, gw) < self.cells).numpy() & hide[:, None, None]  # ... and which of their cells
+        grey = torch.randint(0, 256, (t, gh, gw), dtype=torch.uint8).numpy()
+        rows, cols = np.arange(h) // CELL, np.arange(w) // CELL                     # pixel -> cell
+        mask = chosen[:, rows][:, :, cols] & self.static(x)
+        out = np.where(mask[..., None], grey[:, rows][:, :, cols][..., None], x)
+        if first:
+            out = np.moveaxis(out, -1, 1)
+        out = np.ascontiguousarray(out)
+        sample[self.key] = torch.from_numpy(out) if is_tensor else out
+        return sample
+
+    def __repr__(self):
+        return f"StaleNoise(p={self.p}, cells={self.cells}, tol={self.tol})"

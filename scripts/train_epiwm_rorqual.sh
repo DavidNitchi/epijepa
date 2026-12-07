@@ -19,6 +19,7 @@
 #   frame         random CNN features of x_t        -> z_t            EpiWM as published: the control
 #   latent        random MLP features of (z_t, a_t) -> z_{t+1}        the latent-dynamics score
 #   latent_delta  random MLP features of (z_t, a_t) -> z_{t+1} - z_t
+#   latent_skip   random MLP features of (z_t, a_t) -> z_{t+1} - z_{t-1}   static content cancels in the target
 #   next          random CNN features of x_{t+1}    -> z_t
 #   sigreg        LeWM's own regulariser (model=sigreg, weight 0.09)
 #
@@ -57,8 +58,16 @@
 #   # DISTRACTOR=woodcube (Cube) shows one wood crop per episode wherever a frame shows background, the same
 #   # in every frame of the episode (worldmodel/distractor.py, EpisodeWood). Runs are tagged _noisewood /
 #   # _noisewoodcube. Needs scripts/download_wood_assets_rorqual.sh once; the comparison of all arms is
-#   #   bash scripts/launch_static_background.sh
+#   #   BACKGROUND=wood bash scripts/launch_comparison.sh
 #   sbatch --array=0-1 --export=ALL,DISTRACTOR=wood,ARMS="sigreg latent",WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
+#   # the two fixes for the static background, each on its own (scripts/launch_background_fixes.sh submits both):
+#   # the skip-frame target is an arm,
+#   sbatch --array=0-3 --export=ALL,DISTRACTOR=wood,ARMS=latent_skip,WEIGHTS="0.03 0.1 0.3 1" scripts/train_epiwm_rorqual.sh
+#   # and STALE=<p> is a training augmentation for any arm (train.py stale_noise=<p>): on each frame, with
+#   # probability p, everything that did not change within the window is filled with per-frame noise. Runs are
+#   # tagged _stale<p>; the evaluation that follows is unchanged (clean wood frames). STALE_CELLS=<f> noises that
+#   # fraction of the unchanged 14-px cells instead of all of them (tag _stale<p>c<f>).
+#   sbatch --export=ALL,DISTRACTOR=wood,STALE=0.5,ARMS=latent,WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
 # (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
@@ -111,15 +120,23 @@ DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = co
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
 D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
+STALE="${STALE:-0}"                # training only (any arm): probability, per frame, of noising everything that did not
+                                   # change within the window (train.py stale_noise). 0 = off
+STALE_CELLS="${STALE_CELLS:-1}"    # ... and the fraction of the unchanged 14-px cells noised on such a frame
+S_TAG=""
+if [ "$STALE" != 0 ]; then
+    S_TAG="_stale$STALE"; if [ "$STALE_CELLS" != 1 ]; then S_TAG="${S_TAG}c$STALE_CELLS"; fi
+fi
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
-    frame|next|latent|latent_delta)
+    frame|next|latent|latent_delta|latent_skip)
         ARM_ARGS=(model=epi loss.reg=epi "loss.epi.target=$ARM" "loss.epi.weight=$WEIGHT") ;;
-    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta sigreg)"; exit 1 ;;
+    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
+if [ -n "$S_TAG" ]; then ARM_ARGS+=("stale_noise=$STALE" "stale_cells=$STALE_CELLS"); fi
 if [ -n "$D_TAG" ]; then ARM_ARGS+=("loss.epi.latent_depth=$LATENT_DEPTH"); fi
 
 echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS run=$RUN_NAME"
