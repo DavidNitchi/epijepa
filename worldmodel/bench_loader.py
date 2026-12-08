@@ -72,20 +72,35 @@ def library_facts(dataset, show_source):
         print("----- end of source -----\n")
 
 
+class TimedChain:
+    """The transform chain with a stopwatch on each step. It is installed as the dataset's own transform, because
+    stable_worldmodel applies the transform inside _load_slice, BEFORE __getitem__ reshapes `action` from
+    [num_steps*frameskip, a] to [num_steps, frameskip*a] (the column normalisers expect the raw [., a] shape)."""
+
+    def __init__(self, transforms):
+        self.transforms = transforms
+        self.last = {}
+
+    def __call__(self, sample):
+        for name, tf in self.transforms:
+            t = time.perf_counter()
+            sample = tf(sample)
+            self.last[name] = time.perf_counter() - t
+        return sample
+
+
 def time_per_sample(dataset, transforms, n, rng):
-    """Mean ms per sample: the raw __getitem__ (transform None) and each transform after it, one thread."""
-    saved, dataset.transform = dataset.transform, None
+    """Mean ms per sample: the h5 read (everything in __getitem__ but the transforms) and each transform, one thread."""
+    saved, chain = dataset.transform, TimedChain(transforms)
+    dataset.transform = chain
     idx = rng.choice(len(dataset), size=n + 5, replace=False)
     names = ["raw_read"] + [name for name, _ in transforms]
     cost = dict.fromkeys(names, 0.0)
     for k, i in enumerate(idx):
         t = time.perf_counter()
-        sample = dataset[int(i)]
-        dt = {"raw_read": time.perf_counter() - t}
-        for name, tf in transforms:
-            t = time.perf_counter()
-            sample = tf(sample)
-            dt[name] = time.perf_counter() - t
+        dataset[int(i)]
+        dt = dict(chain.last)
+        dt["raw_read"] = time.perf_counter() - t - sum(dt.values())
         if k >= 5:  # the first few open the file and warm the caches
             for name in names:
                 cost[name] += dt[name]
