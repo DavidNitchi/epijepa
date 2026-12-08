@@ -166,6 +166,67 @@ def reg_rows(emb, pixels, action, target):
     return flat(z), flat(action[:, :-1]), flat(z_next - z if target in ("latent_delta", "latent_act") else z_next)
 
 
+def build_transforms(cfg, dataset, name):
+    """The per-sample transform chain, as (name, transform) pairs in the order they run (bench_loader.py times each).
+
+    Returns the dataset too: the per-episode distractors reload it with their extra columns.
+    """
+    dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
+    dcfg.pop("name")
+    transforms = []
+    if is_wood(cfg.distractor) or is_rect(cfg.distractor):  # per-episode distractors: first step, on the raw frames, as eval.py does
+        ep_col = next((c for c in ("ep_idx", "episode_idx") if has_column(dataset, c)), None)
+        assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
+        extra = [ep_col] + (["step_idx"] if is_rect(cfg.distractor) else [])  # rectangles move: they need each frame's step
+        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], *extra]})
+        if is_wood(cfg.distractor):  # static background (distractor.EpisodeWood)
+            transforms += [("wood", WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col))]
+        else:  # CF-JEPA's sliding rectangles (distractor.EdgeRects)
+            transforms += [("rect", RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(name)), ep_col))]
+    if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
+        transforms += [("stale_noise", StaleNoise(cfg.stale_noise, cfg.stale_cells))]
+    transforms += [("img_preprocess", get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size))]
+    if cfg.distractor and not is_wood(cfg.distractor) and not is_rect(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
+        transforms += [("noise_patch", spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels"))]
+    transforms += [(f"normalize_{c}", get_column_normalizer(dataset, c, c)) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
+    return dataset, transforms
+
+
+def dataset_name(cfg):
+    name = cfg.data.dataset.name
+    if name.endswith(".lance") and not (Path(os.environ["STABLEWM_HOME"]) / "datasets" / name).exists():
+        name = name.replace(".lance", ".h5")  # the HF mirror ships HDF5
+    return name
+
+
+def load_raw_dataset(cfg):
+    """The dataset as LeWM's train.py loads it, without transforms; and its resolved name."""
+    dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
+    dcfg.pop("name")
+    name = dataset_name(cfg)
+    return swm.data.load_dataset(name, transform=None, **dcfg), name
+
+
+def build_data(cfg):
+    """Dataset with its transform chain, the train/val split and both DataLoaders (as LeWM's train.py).
+
+    Also sets cfg.model.action_encoder.input_dim. Returns (dataset, transforms, train_set, val_set, train_dl, val_dl),
+    `transforms` being the (name, transform) pairs of build_transforms.
+    """
+    dataset, name = load_raw_dataset(cfg)
+    dataset, transforms = build_transforms(cfg, dataset, name)
+    dataset.transform = spt.data.transforms.Compose(*(t for _, t in transforms))
+    cfg.model.action_encoder.input_dim = cfg.data.dataset.frameskip * dataset.get_dim("action")
+    gen = torch.Generator().manual_seed(cfg.seed)
+    train_set, val_set = spt.data.random_split(dataset, lengths=[cfg.train_split, 1 - cfg.train_split], generator=gen)
+    lk = dict(batch_size=cfg.loader.batch_size, num_workers=cfg.num_workers, pin_memory=True,
+              persistent_workers=True, prefetch_factor=cfg.loader.prefetch_factor)
+    train_dl = torch.utils.data.DataLoader(train_set, shuffle=True, drop_last=True, generator=gen, **lk)
+    val_dl = torch.utils.data.DataLoader(val_set, shuffle=True, drop_last=True,
+                                         generator=torch.Generator().manual_seed(0), **lk)
+    return dataset, transforms, train_set, val_set, train_dl, val_dl
+
+
 def main():
     cfg = load_cfg(sys.argv[1:])
     torch.manual_seed(cfg.seed); np.random.seed(cfg.seed)
@@ -178,36 +239,7 @@ def main():
     latent = target.startswith("latent")
 
     # ---- data (as LeWM's train.py)
-    dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
-    name = dcfg.pop("name")
-    if name.endswith(".lance") and not (Path(os.environ["STABLEWM_HOME"]) / "datasets" / name).exists():
-        name = name.replace(".lance", ".h5")  # the HF mirror ships HDF5
-    dataset = swm.data.load_dataset(name, transform=None, **dcfg)
-    transforms = []
-    if is_wood(cfg.distractor) or is_rect(cfg.distractor):  # per-episode distractors: first step, on the raw frames, as eval.py does
-        ep_col = next((c for c in ("ep_idx", "episode_idx") if has_column(dataset, c)), None)
-        assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
-        extra = [ep_col] + (["step_idx"] if is_rect(cfg.distractor) else [])  # rectangles move: they need each frame's step
-        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], *extra]})
-        if is_wood(cfg.distractor):  # static background (distractor.EpisodeWood)
-            transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
-        else:  # CF-JEPA's sliding rectangles (distractor.EdgeRects)
-            transforms += [RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(name)), ep_col)]
-    if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
-        transforms += [StaleNoise(cfg.stale_noise, cfg.stale_cells)]
-    transforms += [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
-    if cfg.distractor and not is_wood(cfg.distractor) and not is_rect(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
-        transforms += [spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels")]
-    transforms += [get_column_normalizer(dataset, c, c) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
-    dataset.transform = spt.data.transforms.Compose(*transforms)
-    cfg.model.action_encoder.input_dim = cfg.data.dataset.frameskip * dataset.get_dim("action")
-    gen = torch.Generator().manual_seed(cfg.seed)
-    train_set, val_set = spt.data.random_split(dataset, lengths=[cfg.train_split, 1 - cfg.train_split], generator=gen)
-    lk = dict(batch_size=cfg.loader.batch_size, num_workers=cfg.num_workers, pin_memory=True,
-              persistent_workers=True, prefetch_factor=cfg.loader.prefetch_factor)
-    train_dl = torch.utils.data.DataLoader(train_set, shuffle=True, drop_last=True, generator=gen, **lk)
-    val_dl = torch.utils.data.DataLoader(val_set, shuffle=True, drop_last=True,
-                                         generator=torch.Generator().manual_seed(0), **lk)
+    _, _, train_set, val_set, train_dl, val_dl = build_data(cfg)
 
     # ---- model, regularisers, optimiser
     model = hydra.utils.instantiate(cfg.model).to(dev)
@@ -265,8 +297,18 @@ def main():
     print(f"[{cfg.run_name}] S0={S0:.3f}", flush=True)
 
     log, t0, step, epoch = [], time.time(), 0, 0
+    # Throughput accounting over each log window (no extra sync: the CUDA events are read at log steps only).
+    #   data_ms  main process blocked waiting for the next batch from the DataLoader
+    #   step_ms  wall time per step (the wait included, the logging/validation/checkpoint work excluded)
+    #   gpu_ms   GPU-side span from the start of forward to the end of opt.step (idle gaps inside the step included)
+    win = dict(wait=0.0, wall=0.0, n=0, events=[])
+    t_last = time.perf_counter()
     while step < T:
         for batch in train_dl:
+            t_got = time.perf_counter()
+            win["wait"] += t_got - t_last
+            ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            ev0.record()
             l_pred, l_sig, flat, rows = forward(batch)
             if use_epi:
                 # the CNN reservoir runs in bf16 as in EpiWM; the latent readout stays fp32 (gradients flow through it)
@@ -281,6 +323,9 @@ def main():
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); sched.step(); step += 1
+            ev1.record()
+            win["events"].append((ev0, ev1)); win["n"] += 1
+            win["wall"] += time.perf_counter() - t_last
 
             if step % cfg.log_every == 0 or step == 1:
                 with torch.no_grad():
@@ -288,6 +333,12 @@ def main():
                 row = dict(step=step, epoch=epoch, loss=loss.item(), pred=l_pred.item(), sigreg=l_sig.item(),
                            epi_ratio=epi_ratio, erank=effective_rank(flat.detach()), grad_norm=float(gn),
                            lr=sched.get_last_lr()[0], it_s=step / (time.time() - t0))
+                torch.cuda.synchronize()
+                n = max(1, win["n"])
+                row.update(data_ms=1e3 * win["wait"] / n, step_ms=1e3 * win["wall"] / n,
+                           gpu_ms=sum(a.elapsed_time(b) for a, b in win["events"]) / n,
+                           data_frac=win["wait"] / max(win["wall"], 1e-9))
+                win = dict(wait=0.0, wall=0.0, n=0, events=[])
                 if heldout:  # the in-sample score of the same batch: epi_in - epi_ratio is the credit given to noise
                     with torch.no_grad():
                         row["epi_in"] = float(score_fn([r.detach() for r in rows], heldout=False)) / S0
@@ -310,6 +361,7 @@ def main():
                 save_pretrained(model, run_name=cfg.run_name, config=cfg.model, filename=f"weights_step{step}.pt")
                 json.dump(dict(S0=S0, log=log), open(out_dir / "train_log.json", "w"))
                 model.train()
+            t_last = time.perf_counter()  # logging, validation and checkpointing are not counted as the next step's wait
             if step >= T:
                 break
         epoch += 1
