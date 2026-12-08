@@ -137,9 +137,12 @@ def check_strided(cfg, fast, n, rng):
         t = time.perf_counter(); a = stock[int(i)]; t_stock += time.perf_counter() - t
         t = time.perf_counter(); b = fast[int(i)]; t_fast += time.perf_counter() - t
         assert a.keys() == b.keys(), (a.keys(), b.keys())
-        for k in a:
-            assert torch.equal(a[k], b[k]) if torch.is_tensor(a[k]) else a[k] == b[k], f"strided read differs: sample {i}, key {k}"
-    print(f"strided read == stock read on {n} samples (every key); raw read {1e3 * t_stock / n:.2f} ms -> "
+        for k in a:  # NaN-aware: the last action of each episode is NaN (train.py replaces it with 0)
+            same = (torch.equal(a[k].isnan(), b[k].isnan()) and torch.equal(a[k].nan_to_num(0.0), b[k].nan_to_num(0.0))
+                    if torch.is_tensor(a[k]) and a[k].is_floating_point()
+                    else torch.equal(a[k], b[k]) if torch.is_tensor(a[k]) else a[k] == b[k])
+            assert same, f"strided read differs: sample {i}, key {k}"
+    print(f"strided read == stock read on {n} samples (every key, NaN-aware); raw read {1e3 * t_stock / n:.2f} ms -> "
           f"{1e3 * t_fast / n:.2f} ms per sample")
 
 

@@ -144,6 +144,37 @@ def test_strided_h5():
                 for end in (s + 20, min(s + 17, 200)):
                     assert np.array_equal(np.stack([f["pixels"][i] for i in range(s, end, 5)]), f["pixels"][s:end][::5])
     print("  per-frame h5 read == full read then [::frameskip]")
+    try:
+        from stable_worldmodel.data.formats.hdf5 import HDF5Dataset
+        from data_fast import fast_dataset
+    except ImportError:
+        print("  StridedHDF5Dataset: stable_worldmodel not installed, skipped")
+        return
+    # the class itself, on both layouts: 100 frames per chunk (released datasets: read like the library) and one
+    # frame per chunk (rechunked / collect.py: per-frame reads); NaN final actions as in TwoRoom
+    lens = np.array([90, 130, 60, 120])
+    n = int(lens.sum())
+    pix = rng.integers(0, 256, (n, 16, 16, 3), dtype=np.uint8)
+    act = rng.normal(size=(n, 2)).astype(np.float32)
+    act[np.cumsum(lens) - 1] = np.nan
+    kw = dict(num_steps=4, frameskip=5, keys_to_load=["pixels", "action", "step_idx"], keys_to_cache=["action"])
+    with tempfile.TemporaryDirectory() as d:
+        for c0 in (100, 1):
+            with h5py.File(f"{d}/{c0}.h5", "w") as f:
+                f.create_dataset("pixels", data=pix, chunks=(c0, 16, 16, 3), compression="gzip")
+                f.create_dataset("action", data=act)
+                f.create_dataset("step_idx", data=np.concatenate([np.arange(k) for k in lens]))
+                f.create_dataset("ep_len", data=lens)
+                f.create_dataset("ep_offset", data=np.concatenate([[0], np.cumsum(lens)[:-1]]))
+            stock = HDF5Dataset(path=f"{d}/{c0}.h5", **kw)
+            fast = fast_dataset(HDF5Dataset(path=f"{d}/{c0}.h5", **kw))
+            assert type(fast).__name__ == "StridedHDF5Dataset"
+            for i in range(0, len(stock), 7):
+                a, b = stock[i], fast[i]
+                assert torch.equal(a["pixels"], b["pixels"]) and torch.equal(a["step_idx"], b["step_idx"])
+                assert torch.equal(a["action"].nan_to_num(7.0), b["action"].nan_to_num(7.0))
+            assert fast._dsets["pixels"][1] == (c0 == 1), "per-frame reads exactly when one frame per chunk"
+    print("  StridedHDF5Dataset == HDF5Dataset on 100-frame and 1-frame chunked files")
 
 
 if __name__ == "__main__":

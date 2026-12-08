@@ -74,8 +74,8 @@ Static background (wood), the two fixes under test, each on its own:
 Moving distractors (CF-JEPA's sliding rectangles, N = 2) with the action-centred score:
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_act loss.epi.heldout=true loss.epi.weight=0.3 distractor=rect2 max_steps=30000 run_name=tw_act_rect2
 Any config key can be overridden with key=value (e.g. seed=2, num_workers=4).
-Throughput: the DataLoader workers only read frames (data_fast.py reads just the frames a window uses) and ship
-them as uint8; the sliding rectangles, the preprocessing and the noise patch run on the batch on the GPU
+Throughput: the DataLoader workers only read frames (data_fast.py reads just the frames a window uses; the released
+datasets store 100 frames per compressed chunk, so rewrite them once with scripts/rechunk_h5.py) and ship them as uint8; the sliding rectangles, the preprocessing and the noise patch run on the batch on the GPU
 (gpu_aug.py). Same images as the CPU chain; gpu_aug=false strided_read=false restores the old path exactly.
 Logs carry data_ms / step_ms / gpu_ms / data_frac: how much of a step was spent waiting for data.
 """
@@ -232,7 +232,8 @@ def dataset_name(cfg):
 
 def load_raw_dataset(cfg, strided=None):
     """The dataset as LeWM's train.py loads it, without transforms; and its resolved name. strided (default
-    cfg.strided_read) reads only the frames a window uses (data_fast.py): the same samples, ~5x less decoding."""
+    cfg.strided_read) reads only the frames a window uses when the file stores one frame per chunk (data_fast.py;
+    scripts/rechunk_h5.py): the same samples, ~5x less decoding."""
     dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
     dcfg.pop("name")
     name = dataset_name(cfg)
