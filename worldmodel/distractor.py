@@ -54,15 +54,16 @@ class NoisePatch:
     def __call__(self, x):
         # Global torch RNG on purpose: DataLoader workers are seeded differently by PyTorch, whereas a generator
         # stored on this object would be copied into every worker and give them identical noise sequences.
-        lead, (h, w) = x.shape[:-3], x.shape[-2:]
-        mean = torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1)
-        std = torch.tensor(IMAGENET_STD).view(1, 3, 1, 1)
+        # Draws on x's device, so train.py's gpu_aug can run it on the batch on the GPU (CUDA RNG there).
+        lead, (h, w), dev = x.shape[:-3], x.shape[-2:], x.device
+        mean = torch.tensor(IMAGENET_MEAN, device=dev).view(1, 3, 1, 1)
+        std = torch.tensor(IMAGENET_STD, device=dev).view(1, 3, 1, 1)
         x = x.clone()
         flat = x.reshape(-1, 3, h, w)  # a copy if x is not contiguous, so it is written back below
         n = flat.shape[0]
         if not self.scatter:
             s, cell = self.n, math.ceil(self.n / self.grid)
-            colours = (torch.rand(n, 3, self.grid, self.grid) - mean) / std  # one pattern per frame, RGB in [0, 1]
+            colours = (torch.rand(n, 3, self.grid, self.grid, device=dev) - mean) / std  # one pattern per frame, RGB in [0, 1]
             flat[..., :s, w - s:] = colours.repeat_interleave(cell, 2).repeat_interleave(cell, 3)[:, :, :s, :s].to(x.dtype)
         else:
             gh, gw = h // CELL, w // CELL
@@ -70,11 +71,11 @@ class NoisePatch:
             red = rgb[:, 0] - torch.maximum(rgb[:, 1], rgb[:, 2])  # [n, H, W]
             agent = F.max_pool2d(red[:, None], CELL) > RED          # [n, 1, gh, gw]: cells holding agent pixels
             protected = F.max_pool2d(agent.float(), 3, 1, 1).flatten(1) > 0  # ... and the cells touching them
-            score = torch.rand(n, gh * gw).masked_fill(protected, -1.0)
-            chosen = torch.zeros(n, gh * gw, dtype=torch.bool).scatter_(1, score.topk(self.n, 1).indices, True)
+            score = torch.rand(n, gh * gw, device=dev).masked_fill(protected, -1.0)
+            chosen = torch.zeros(n, gh * gw, dtype=torch.bool, device=dev).scatter_(1, score.topk(self.n, 1).indices, True)
             chosen &= ~protected  # only matters if fewer than n cells are free
             mask = chosen.view(n, 1, gh, gw).repeat_interleave(CELL, 2).repeat_interleave(CELL, 3)
-            grey = torch.rand(n, 1, gh, gw).repeat_interleave(CELL, 2).repeat_interleave(CELL, 3)
+            grey = torch.rand(n, 1, gh, gw, device=dev).repeat_interleave(CELL, 2).repeat_interleave(CELL, 3)
             noise = ((grey - mean) / std).to(x.dtype)  # the same grey level on the three channels
             flat[..., : gh * CELL, : gw * CELL] = torch.where(mask, noise, flat[..., : gh * CELL, : gw * CELL])
         return flat.reshape(x.shape)

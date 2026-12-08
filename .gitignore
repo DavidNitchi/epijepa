@@ -11,3 +11,6 @@ results/rorqual_results/
 *.pdf
 results
 *.pptx
+timing_outs
+*.gif
+.DS_Store

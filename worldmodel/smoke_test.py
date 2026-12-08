@@ -289,4 +289,14 @@ for step in range(0, 224, 3):
     assert changed.sum() >= 49 * 18 - 8 * 49 and (arm[changed] == floor[0, 0]).all(), "only floor pixels are covered: the arm stays in front"
 assert seen.sum() > 0.8 * 49 * 224
 print("moving distractors ok")
+
+# the throughput changes: GPU image pipeline, action_centred fast path, strided h5 read (test_gpu_aug.py)
+import test_gpu_aug  # noqa: E402
+
+for t in (test_gpu_aug.test_rects, test_gpu_aug.test_preprocess, test_gpu_aug.test_pipeline,
+          test_gpu_aug.test_action_centred, test_gpu_aug.test_strided_h5):
+    t()
+c4 = train.load_cfg(base + ["gpu_aug=false", "strided_read=false"])
+assert c4.gpu_aug is False and c4.strided_read is False and train.load_cfg(base).gpu_aug is True
+print("gpu_aug ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

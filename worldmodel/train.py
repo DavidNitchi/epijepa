@@ -74,6 +74,10 @@ Static background (wood), the two fixes under test, each on its own:
 Moving distractors (CF-JEPA's sliding rectangles, N = 2) with the action-centred score:
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_act loss.epi.heldout=true loss.epi.weight=0.3 distractor=rect2 max_steps=30000 run_name=tw_act_rect2
 Any config key can be overridden with key=value (e.g. seed=2, num_workers=4).
+Throughput: the DataLoader workers only read frames (data_fast.py reads just the frames a window uses) and ship
+them as uint8; the sliding rectangles, the preprocessing and the noise patch run on the batch on the GPU
+(gpu_aug.py). Same images as the CPU chain; gpu_aug=false strided_read=false restores the old path exactly.
+Logs carry data_ms / step_ms / gpu_ms / data_frac: how much of a step was spent waiting for data.
 """
 import json
 import math
@@ -81,6 +85,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import hydra
 import numpy as np
@@ -95,6 +100,8 @@ sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
 from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood, rect_env  # noqa: E402
+from data_fast import fast_dataset  # noqa: E402
+from gpu_aug import GpuEdgeRects, GpuPipeline  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -118,6 +125,9 @@ def load_cfg(argv):
     cfg.stale_noise = 0  # training augmentation (distractor.StaleNoise): probability, per frame, of filling the cells that
     #                      did not change within the window with random grey. 0 = off. Not applied in evaluation
     cfg.stale_cells = 1.0  # ... and the fraction of those cells that is filled on such a frame
+    cfg.gpu_aug = True  # rectangles, uint8 -> float preprocessing and noise patch on the GPU, on the batch (gpu_aug.py);
+    #                     false = in the DataLoader workers, as before. Same images either way (see gpu_aug.py)
+    cfg.strided_read = True  # read only the frames a window uses from the h5 file (data_fast.py); same samples
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")
@@ -167,29 +177,50 @@ def reg_rows(emb, pixels, action, target):
 
 
 def build_transforms(cfg, dataset, name):
-    """The per-sample transform chain, as (name, transform) pairs in the order they run (bench_loader.py times each).
+    """The per-sample (DataLoader worker) transform chain, as (name, transform) pairs in the order they run
+    (bench_loader.py times each), and the GpuPipeline that forward() applies to the batch (None if gpu_aug=false).
 
-    Returns the dataset too: the per-episode distractors reload it with their extra columns.
+    gpu_aug=true moves the image steps out of the workers: the sliding rectangles, the uint8 -> normalised float
+    conversion and the noise patch run on the batch on the GPU (gpu_aug.py), and the workers ship raw uint8
+    frames. The static background (wood) and stale noise stay in the workers. gpu_aug=false is the CPU chain as
+    it always was. Returns the dataset too: the per-episode distractors reload it with their extra columns.
     """
     dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
     dcfg.pop("name")
-    transforms = []
+    on_gpu = bool(cfg.gpu_aug)
+    rect_on_gpu = on_gpu and is_rect(cfg.distractor) and not cfg.stale_noise  # stale noise must see the rectangles
+    if on_gpu and is_rect(cfg.distractor) and cfg.stale_noise:
+        print("[gpu_aug] stale_noise runs after the rectangles in the workers, so the rectangles stay on the CPU too", flush=True)
+    transforms, gpu_rects, ep_col = [], None, None
     if is_wood(cfg.distractor) or is_rect(cfg.distractor):  # per-episode distractors: first step, on the raw frames, as eval.py does
         ep_col = next((c for c in ("ep_idx", "episode_idx") if has_column(dataset, c)), None)
         assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
         extra = [ep_col] + (["step_idx"] if is_rect(cfg.distractor) else [])  # rectangles move: they need each frame's step
-        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], *extra]})
+        # cached too: small integer columns, read from memory instead of from the h5 file for every sample
+        dataset = fast_dataset(swm.data.load_dataset(name, transform=None, **{
+            **dcfg, "keys_to_load": [*dcfg["keys_to_load"], *extra],
+            "keys_to_cache": [*dcfg.get("keys_to_cache", []), *extra]}), cfg.strided_read)
         if is_wood(cfg.distractor):  # static background (distractor.EpisodeWood)
             transforms += [("wood", WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col))]
         else:  # CF-JEPA's sliding rectangles (distractor.EdgeRects)
-            transforms += [("rect", RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(name)), ep_col))]
+            rects = EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(name))
+            if rect_on_gpu:
+                gpu_rects = GpuEdgeRects(rects, int(np.max(dataset.get_col_data(ep_col))) + 1)
+            else:
+                transforms += [("rect", RectFrames(rects, ep_col))]
     if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
         transforms += [("stale_noise", StaleNoise(cfg.stale_noise, cfg.stale_cells))]
-    transforms += [("img_preprocess", get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size))]
-    if cfg.distractor and not is_wood(cfg.distractor) and not is_rect(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
-        transforms += [("noise_patch", spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels"))]
+    noise = NoisePatch(cfg.distractor) if cfg.distractor and not is_wood(cfg.distractor) and not is_rect(cfg.distractor) else None
+    if not on_gpu:
+        transforms += [("img_preprocess", get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size))]
+        if noise is not None:  # last image step, so the encoder and the frame reservoir both see the patch
+            transforms += [("noise_patch", spt.data.transforms.WrapTorchTransform(noise, source="pixels", target="pixels"))]
     transforms += [(f"normalize_{c}", get_column_normalizer(dataset, c, c)) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
-    return dataset, transforms
+    gpu = None
+    if on_gpu:  # the stats stable_pretraining's ToImage uses (utils.get_img_preprocessor)
+        stats = spt.data.dataset_stats.ImageNet
+        gpu = GpuPipeline(stats["mean"], stats["std"], cfg.img_size, rects=gpu_rects, ep_col=ep_col, noise=noise)
+    return dataset, transforms, gpu
 
 
 def dataset_name(cfg):
@@ -199,32 +230,41 @@ def dataset_name(cfg):
     return name
 
 
-def load_raw_dataset(cfg):
-    """The dataset as LeWM's train.py loads it, without transforms; and its resolved name."""
+def load_raw_dataset(cfg, strided=None):
+    """The dataset as LeWM's train.py loads it, without transforms; and its resolved name. strided (default
+    cfg.strided_read) reads only the frames a window uses (data_fast.py): the same samples, ~5x less decoding."""
     dcfg = OmegaConf.to_container(cfg.data.dataset, resolve=True)
     dcfg.pop("name")
     name = dataset_name(cfg)
-    return swm.data.load_dataset(name, transform=None, **dcfg), name
+    ds = swm.data.load_dataset(name, transform=None, **dcfg)
+    return fast_dataset(ds, cfg.strided_read if strided is None else strided), name
 
 
 def build_data(cfg):
     """Dataset with its transform chain, the train/val split and both DataLoaders (as LeWM's train.py).
 
-    Also sets cfg.model.action_encoder.input_dim. Returns (dataset, transforms, train_set, val_set, train_dl, val_dl),
-    `transforms` being the (name, transform) pairs of build_transforms.
+    Also sets cfg.model.action_encoder.input_dim. Returns a namespace with dataset, transforms (the (name,
+    transform) pairs of build_transforms), gpu (the GpuPipeline, or None), train_set, val_set, train_dl, val_dl.
     """
     dataset, name = load_raw_dataset(cfg)
-    dataset, transforms = build_transforms(cfg, dataset, name)
+    dataset, transforms, gpu = build_transforms(cfg, dataset, name)
     dataset.transform = spt.data.transforms.Compose(*(t for _, t in transforms))
     cfg.model.action_encoder.input_dim = cfg.data.dataset.frameskip * dataset.get_dim("action")
     gen = torch.Generator().manual_seed(cfg.seed)
     train_set, val_set = spt.data.random_split(dataset, lengths=[cfg.train_split, 1 - cfg.train_split], generator=gen)
-    lk = dict(batch_size=cfg.loader.batch_size, num_workers=cfg.num_workers, pin_memory=True,
-              persistent_workers=True, prefetch_factor=cfg.loader.prefetch_factor)
-    train_dl = torch.utils.data.DataLoader(train_set, shuffle=True, drop_last=True, generator=gen, **lk)
-    val_dl = torch.utils.data.DataLoader(val_set, shuffle=True, drop_last=True,
-                                         generator=torch.Generator().manual_seed(0), **lk)
-    return dataset, transforms, train_set, val_set, train_dl, val_dl
+    train_dl = torch.utils.data.DataLoader(
+        train_set, shuffle=True, drop_last=True, generator=gen, batch_size=cfg.loader.batch_size,
+        num_workers=cfg.num_workers, pin_memory=True, persistent_workers=cfg.num_workers > 0,
+        prefetch_factor=cfg.loader.prefetch_factor if cfg.num_workers > 0 else None)
+    # validation reads 20 batches every ckpt_every steps: a couple of short-lived workers, so it does not keep
+    # processes (and their prefetched batches) competing with the training workers for the job's CPUs
+    vw = min(2, cfg.num_workers)
+    val_dl = torch.utils.data.DataLoader(
+        val_set, shuffle=True, drop_last=True, generator=torch.Generator().manual_seed(0),
+        batch_size=cfg.loader.batch_size, num_workers=vw, pin_memory=True, persistent_workers=False,
+        prefetch_factor=2 if vw > 0 else None)
+    return SimpleNamespace(dataset=dataset, transforms=transforms, gpu=gpu, train_set=train_set, val_set=val_set,
+                           train_dl=train_dl, val_dl=val_dl)
 
 
 def main():
@@ -239,7 +279,8 @@ def main():
     latent = target.startswith("latent")
 
     # ---- data (as LeWM's train.py)
-    _, _, train_set, val_set, train_dl, val_dl = build_data(cfg)
+    data = build_data(cfg)
+    train_set, val_set, train_dl, val_dl, gpu_aug = data.train_set, data.val_set, data.train_dl, data.val_dl, data.gpu
 
     # ---- model, regularisers, optimiser
     model = hydra.utils.instantiate(cfg.model).to(dev)
@@ -260,7 +301,7 @@ def main():
             return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout,
                                               centre_actions=target == "latent_act")
         return (dynamics_epiplexity if target == "next" else epiplexity)(*rows, reservoir, heldout)
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay)
+    opt = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay, fused=True)
     T, warm = cfg.max_steps, max(1, int(0.01 * cfg.max_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * min(1.0, (s - warm) / max(1, T - warm)))))
@@ -271,10 +312,13 @@ def main():
     OmegaConf.save(cfg, out_dir / "config.yaml")
     print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} stale_noise={cfg.stale_noise} steps={T} train={len(train_set)} val={len(val_set)} "
           f"params={sum(p.numel() for p in model.parameters()) / 1e6:.1f}M", flush=True)
+    print(f"[{cfg.run_name}] workers: {[n for n, _ in data.transforms]} | on GPU: {gpu_aug} | strided_read={cfg.strided_read}", flush=True)
 
-    def forward(batch):
-        """Prediction loss, SIGReg (always computed; logged for both arms), all embeddings, and the score's rows."""
+    def forward(batch, sig=True):
+        """Prediction loss, SIGReg (None if not sig: the epi arms only log it), all embeddings, the score's rows."""
         batch = {k: v.to(dev, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
+        if gpu_aug is not None:  # rectangles, preprocessing, noise patch on the GPU (the workers ship uint8 frames)
+            batch = gpu_aug(batch)
         batch["action"] = torch.nan_to_num(batch["action"], 0.0)
         with torch.autocast("cuda", torch.bfloat16):
             out = model.encode(batch)
@@ -282,7 +326,7 @@ def main():
             pred = model.predict(emb[:, :H], act[:, :H])
         emb = emb.float()
         l_pred = (pred.float() - emb[:, P:]).pow(2).mean()
-        l_sig = sigreg(emb.transpose(0, 1))
+        l_sig = sigreg(emb.transpose(0, 1)) if sig else None
         flat = emb.reshape(-1, emb.size(-1))
         return l_pred, l_sig, flat, reg_rows(emb, batch["pixels"], batch["action"], target)
 
@@ -302,6 +346,16 @@ def main():
     #   step_ms  wall time per step (the wait included, the logging/validation/checkpoint work excluded)
     #   gpu_ms   GPU-side span from the start of forward to the end of opt.step (idle gaps inside the step included)
     win = dict(wait=0.0, wall=0.0, n=0, events=[])
+    # A non-finite loss is flagged on the GPU and checked at log and checkpoint steps: testing it on the CPU every
+    # step made the CPU wait for the GPU each step, so it could not queue the next step's work in the meantime.
+    bad, checked = torch.zeros((), dtype=torch.bool, device=dev), 0
+
+    def check_finite():
+        nonlocal checked
+        if bad.item():
+            raise RuntimeError(f"non-finite loss between steps {checked + 1} and {step}")
+        checked = step
+
     t_last = time.perf_counter()
     while step < T:
         for batch in train_dl:
@@ -309,7 +363,8 @@ def main():
             win["wait"] += t_got - t_last
             ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             ev0.record()
-            l_pred, l_sig, flat, rows = forward(batch)
+            log_now = (step + 1) % cfg.log_every == 0 or step == 0
+            l_pred, l_sig, flat, rows = forward(batch, sig=log_now or not use_epi)
             if use_epi:
                 # the CNN reservoir runs in bf16 as in EpiWM; the latent readout stays fp32 (gradients flow through it)
                 with torch.autocast("cuda", torch.bfloat16, enabled=not latent):
@@ -317,8 +372,7 @@ def main():
                 loss = l_pred - cfg.loss.epi.weight * s
             else:
                 loss = l_pred + cfg.loss.sigreg.weight * l_sig
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite loss at step {step}")
+            bad |= ~torch.isfinite(loss.detach())
             opt.zero_grad(set_to_none=True)
             loss.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -327,7 +381,8 @@ def main():
             win["events"].append((ev0, ev1)); win["n"] += 1
             win["wall"] += time.perf_counter() - t_last
 
-            if step % cfg.log_every == 0 or step == 1:
+            if log_now:
+                check_finite()
                 with torch.no_grad():
                     epi_ratio = float(s) if use_epi else float(score_fn([r.detach() for r in rows])) / S0
                 row = dict(step=step, epoch=epoch, loss=loss.item(), pred=l_pred.item(), sigreg=l_sig.item(),
@@ -346,14 +401,16 @@ def main():
                 print(f"[{cfg.run_name}] " + " ".join(f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}" for k, v in row.items()), flush=True)
 
             if step % cfg.ckpt_every == 0 or step == T:
+                check_finite()
                 model.eval()
                 with torch.no_grad():  # 20 validation batches
-                    vals = []
-                    for i, vb in enumerate(val_dl):
+                    vals, val_it = [], iter(val_dl)
+                    for i, vb in enumerate(val_it):
                         vp, vs, vflat, vrows = forward(vb)
                         vals.append((float(vp), float(vs), float(score_fn(vrows)) / S0, effective_rank(vflat)))
                         if i == 19:
                             break
+                    del val_it  # shuts its workers down
                 v = np.mean(vals, 0)
                 val = dict(step=step, val_pred=v[0], val_sigreg=v[1], val_epi_ratio=v[2], val_erank=v[3])
                 print(f"[{cfg.run_name}] VAL " + " ".join(f"{k}={x:.4g}" if isinstance(x, float) else f"{k}={x}" for k, x in val.items()), flush=True)

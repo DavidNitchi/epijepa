@@ -4,11 +4,14 @@ Builds exactly the dataset, transform chain and DataLoader train.py uses (train.
 reports three things:
 
   1. the dataset class stable_worldmodel gives us, where its source lives, the source of the class(es) defining
-     __getitem__ (how the HDF5 file is opened and which frames are read), and the raw sample's keys/dtypes/shapes;
+     __getitem__ (how the HDF5 file is opened and which frames are read), the raw sample's keys/dtypes/shapes and
+     the h5 storage layout; with strided_read (default) a check that the strided read (data_fast.py) returns
+     exactly the stock samples, and both read times;
   2. per-sample CPU cost in ONE process with one torch thread (what a DataLoader worker has): the raw read, then
-     each transform of the chain timed separately;
+     each transform of the worker chain timed separately (with gpu_aug, the image steps are not in it);
   3. the DataLoader's throughput (batches/s, samples/s) at the configured num_workers, i.e. the ceiling on
-     training it/s, plus the size of a batch and the time to copy it to the GPU.
+     training it/s, plus the size of a batch, the time to copy it to the GPU and, with gpu_aug (default), the
+     GPU pipeline's time per batch and a check that it reproduces the CPU chain (gpu_aug=false) on real samples.
 
 Takes train.py's key=value overrides, plus:
   bench_samples=200   samples timed in part 2
@@ -113,11 +116,66 @@ def time_per_sample(dataset, transforms, n, rng):
     return total / n
 
 
+def h5_layout(raw):
+    """How the pixels are stored: chunk shape and compression decide what a read of a few frames costs."""
+    import h5py
+    with h5py.File(raw.h5_path, "r") as f:
+        for col in ("pixels", "action", "ep_idx", "step_idx"):
+            if col in f:
+                d = f[col]
+                print(f"h5 {col:<9s} shape={d.shape} dtype={d.dtype} chunks={d.chunks} compression={d.compression} "
+                      f"opts={d.compression_opts} filters={list(d._filters)}")
+
+
+def check_strided(cfg, fast, n, rng):
+    """The strided read returns exactly the stock library's samples; and what each costs."""
+    stock, _ = train.load_raw_dataset(cfg, strided=False)
+    assert type(stock).__name__ == "HDF5Dataset" and type(fast).__name__ == "StridedHDF5Dataset", (type(stock), type(fast))
+    idx = rng.choice(len(fast), size=n, replace=False)
+    t_stock = t_fast = 0.0
+    for i in idx:
+        t = time.perf_counter(); a = stock[int(i)]; t_stock += time.perf_counter() - t
+        t = time.perf_counter(); b = fast[int(i)]; t_fast += time.perf_counter() - t
+        assert a.keys() == b.keys(), (a.keys(), b.keys())
+        for k in a:
+            assert torch.equal(a[k], b[k]) if torch.is_tensor(a[k]) else a[k] == b[k], f"strided read differs: sample {i}, key {k}"
+    print(f"strided read == stock read on {n} samples (every key); raw read {1e3 * t_stock / n:.2f} ms -> "
+          f"{1e3 * t_fast / n:.2f} ms per sample")
+
+
+def check_gpu_aug(cfg, data, n, rng):
+    """The GPU pipeline on the workers' output equals the CPU chain (gpu_aug=false) on the same samples."""
+    from omegaconf import OmegaConf
+    if data.gpu.noise is not None or cfg.stale_noise:
+        print("gpu_aug check: skipped (noise patch / stale noise are random; test_gpu_aug.py checks the noise patch)")
+        return
+    cpu_cfg = OmegaConf.merge(cfg, {"gpu_aug": False})
+    raw, name = train.load_raw_dataset(cpu_cfg)
+    cpu_ds, cpu_tf, _ = train.build_transforms(cpu_cfg, raw, name)
+    cpu_ds.transform = train.spt.data.transforms.Compose(*(t for _, t in cpu_tf))
+    idx = [int(i) for i in rng.choice(len(data.dataset), size=min(n, 64), replace=False)]
+    collate = torch.utils.data.default_collate
+    ref = collate([cpu_ds[i] for i in idx])
+    got = collate([data.dataset[i] for i in idx])
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    got = data.gpu({k: v.to(dev) for k, v in got.items() if torch.is_tensor(v)})
+    d = (got["pixels"].float().cpu() - ref["pixels"].float()).abs()
+    exact = (d < 1e-6).float().mean().item()
+    one_level = 1.01 / 255 / min(data.gpu.std)
+    ok = d.max().item() <= one_level and exact > 0.999
+    for k in ref:
+        if k != "pixels" and torch.is_tensor(ref[k]):
+            ok &= torch.allclose(got[k].float().cpu(), ref[k].float(), equal_nan=True)
+    print(f"gpu_aug check on {len(idx)} samples ({dev}): {'OK' if ok else 'MISMATCH'} (pixels max |diff| {d.max().item():.2e}, "
+          f"exact {exact:.6f}; other keys equal)")
+    assert ok, "the GPU pipeline does not reproduce the CPU chain"
+
+
 def main():
     opts, argv = pop_bench_args(sys.argv[1:])
     cfg = train.load_cfg(argv)
     torch.manual_seed(cfg.seed); np.random.seed(cfg.seed)
-    print(f"distractor={cfg.distractor} stale_noise={cfg.stale_noise} num_workers={cfg.num_workers} "
+    print(f"distractor={cfg.distractor} stale_noise={cfg.stale_noise} gpu_aug={cfg.gpu_aug} strided_read={cfg.strided_read} num_workers={cfg.num_workers} "
           f"batch_size={cfg.loader.batch_size} prefetch_factor={cfg.loader.prefetch_factor} dataset={cfg.data.dataset.name}", flush=True)
 
     # ---- 1. the library's dataset and a raw sample
@@ -129,10 +187,14 @@ def main():
     print("raw sample (transform=None):")
     for k, v in sample.items():
         print(f"  {k:<14s} {describe(v)}")
+    h5_layout(raw)
+    if cfg.strided_read:
+        check_strided(cfg, raw, opts["bench_samples"], np.random.default_rng(cfg.seed + 1))
 
     # ---- 2. per-sample cost, as one DataLoader worker sees it
     print("\n===== 2. per-sample cost =====", flush=True)
-    dataset, transforms = train.build_transforms(cfg, raw, name)
+    dataset, transforms, gpu = train.build_transforms(cfg, raw, name)
+    print(f"worker chain: {[n for n, _ in transforms]} | on GPU: {gpu}")
     threads = torch.get_num_threads()
     torch.set_num_threads(1)  # DataLoader workers run with one torch thread
     per_sample = time_per_sample(dataset, transforms, opts["bench_samples"], np.random.default_rng(cfg.seed))
@@ -143,7 +205,8 @@ def main():
 
     # ---- 3. the DataLoader itself
     print("\n===== 3. DataLoader throughput =====", flush=True)
-    _, _, _, _, train_dl, _ = train.build_data(cfg)
+    data = train.build_data(cfg)
+    train_dl = data.train_dl
     it = iter(train_dl)
     t = time.perf_counter()
     for _ in range(opts["bench_warmup"]):
@@ -171,6 +234,17 @@ def main():
             _ = {k: v.to("cuda", non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
             torch.cuda.synchronize(); copies.append(time.perf_counter() - t)
         print(f"host->GPU copy of one batch: {1e3 * np.median(copies):.1f} ms")
+        if data.gpu is not None:
+            on_dev = {k: v.to("cuda", non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
+            ms = []
+            for _ in range(6):
+                b = dict(on_dev)
+                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0.record(); data.gpu(b); e1.record(); torch.cuda.synchronize()
+                ms.append(e0.elapsed_time(e1))
+            print(f"GPU pipeline on one batch: {np.median(ms[1:]):.2f} ms ({data.gpu})")
+    if data.gpu is not None:
+        check_gpu_aug(cfg, data, opts["bench_samples"], np.random.default_rng(cfg.seed + 2))
     print(f"\nSUMMARY distractor={cfg.distractor} num_workers={nw}: loader ceiling {n / dt:.2f} it/s, "
           f"{1e3 * per_sample:.2f} ms/sample CPU, {mb:.0f} MB/batch", flush=True)
 

@@ -145,8 +145,16 @@ def action_centred(reservoir, z, a):
         n, out = z.shape[0] // 2, []
         for zz, aa in ((z[:n], a[:n]), (z[n:], a[n:])):
             k = zz.shape[0]
-            mean = reservoir(zz.repeat_interleave(k, 0), aa.repeat(k, 1)).view(k, k, -1).mean(1)
-            out.append(reservoir(zz, aa) - mean)
+            if isinstance(reservoir, LatentReservoir) and len(reservoir.mid) == 0:
+                # depth 1: h(z, a) = out(elu(fz(z) + fa(a))) with `out` affine, so the mean over actions can be taken
+                # before it: the same features, without pushing k^2 rows through fz, fa and out
+                hz, ha = reservoir.fz(zz), reservoir.fa(aa)
+                mean = reservoir.out(F.elu(hz[:, None] + ha[None]).mean(1))
+                own = reservoir.out(F.elu(hz + ha))
+            else:
+                mean = reservoir(zz.repeat_interleave(k, 0), aa.repeat(k, 1)).view(k, k, -1).mean(1)
+                own = reservoir(zz, aa)
+            out.append(own - mean)
         return torch.cat(out)
 
 
