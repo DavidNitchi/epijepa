@@ -72,7 +72,7 @@
 #   sbatch --export=ALL,DISTRACTOR=wood,STALE=0.5,ARMS=latent,WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
 #   # moving distractors, in training and in the evaluation that follows: DISTRACTOR=rect2 is CF-JEPA's protocol,
 #   # two coloured rectangles per episode sliding along the frame edges (worldmodel/distractor.py, EdgeRects;
-#   # TwoRoom only; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
+#   # TwoRoom and Reacher; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
 #   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
 #
@@ -100,7 +100,8 @@ case "$ENV_NAME" in
     cube)    DATA_CFG=ogb;     H5_REL="ogbench/cube_single_expert.h5"; PREFIX=cube; DEFAULT_STEPS=60000 ;;
     pusht)   DATA_CFG=pusht;   H5_REL="pusht_expert_train.h5";         PREFIX=pusht; DEFAULT_STEPS=60000 ;;
     scene)   DATA_CFG=scene;   H5_REL="ogbench/scene_play.h5";         PREFIX=scene; DEFAULT_STEPS=60000 ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene)"; exit 1 ;;
+    reacher) DATA_CFG=dmc;     H5_REL="reacher.h5";                    PREFIX=reacher; DEFAULT_STEPS=60000 ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene reacher)"; exit 1 ;;
 esac
 
 # --- grid: task -> (arm, lambda, seed), arm-major then lambda ------------------
@@ -124,7 +125,7 @@ W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGH
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
 DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = corner patch (px), s12 = 12 scattered cells.
                                    # Static per-episode background: wood (TwoRoom, Push-T), woodcube (Cube).
-                                   # Moving rectangles (CF-JEPA, TwoRoom): rect2, rect<N>. 0 = off
+                                   # Moving rectangles (CF-JEPA; TwoRoom, Reacher): rect2, rect<N>. 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
 D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
@@ -184,7 +185,7 @@ if [ "$RUN_EVAL" = 1 ] && [ "${DRY_RUN:-0}" != 1 ]; then
 fi
 
 # --- Stage the dataset to node-local NVMe ($SLURM_TMPDIR) ----------------------
-# Training does random reads over the HDF5 (12.8 GB TwoRoom, 46 GB Push-T, 102 GB Cube) from 6 workers; those are slow and
+# Training does random reads over the HDF5 (12.8 GB TwoRoom, 46 GB Push-T, 99 GB Reacher, 102 GB Cube) from 6 workers; those are slow and
 # jittery on Lustre. The copy is one sequential read. Falls back to $SCRATCH if there is no room or it fails.
 H5_NAME="$H5_REL"
 SRC_H5="$STABLEWM_HOME/datasets/$H5_NAME"
@@ -200,8 +201,8 @@ if [[ "$DISTRACTOR" == wood* ]] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/asse
     echo "ERROR: DISTRACTOR=$DISTRACTOR needs the wood assets. Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
-if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" != tworoom ]; then
-    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is only set up for tworoom: where the rectangles may go without hiding the task is defined per environment (worldmodel/distractor.py, EdgeRects)."
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" != tworoom ] && [ "$ENV_NAME" != reacher ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is only set up for tworoom and reacher: what stays in front of the rectangles is defined per environment (worldmodel/distractor.py, RECT_ENVS)."
     exit 1
 fi
 export DATA_ROOT="$STABLEWM_HOME"    # root holding datasets/<file>; the eval script reads it too

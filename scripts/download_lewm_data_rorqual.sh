@@ -6,15 +6,16 @@
 #   bash scripts/download_lewm_data_rorqual.sh tworoom    #  3.4 GB download ->  12.8 GB tworoom.h5
 #   bash scripts/download_lewm_data_rorqual.sh cube       # 46.2 GB download -> 101.9 GB ogbench/cube_single_expert.h5
 #   bash scripts/download_lewm_data_rorqual.sh pusht      # 13.1 GB download ->  46.3 GB pusht_expert_train.h5
+#   bash scripts/download_lewm_data_rorqual.sh reacher    # 23.8 GB download ->  98.9 GB reacher.h5
 #
-# Each repo (quentinll/lewm-tworooms, -cube, -pusht) ships one file: a .tar.zst holding a single .h5 for
-# TwoRoom and Cube, a bare zstd-compressed .h5 for Push-T. It is
+# Each repo (quentinll/lewm-tworooms, -cube, -pusht, -reacher) ships one file: a .tar.zst holding a single .h5 for
+# TwoRoom, Cube and Reacher, a bare zstd-compressed .h5 for Push-T. It is
 # unpacked to $STABLEWM_HOME/datasets/<path above> (STABLEWM_HOME defaults to $SCRATCH/stablewm), which is where
-# train.py (data=tworoom / ogb / pusht) and eval.py (tworoom.yaml / cube.yaml / pusht.yaml) look for it. Space
-# needed while unpacking is download + unpacked size (Cube: about 150 GB, Push-T: 60 GB); the download is deleted afterwards unless
+# train.py (data=tworoom / ogb / pusht / dmc) and eval.py (tworoom.yaml / cube.yaml / pusht.yaml / reacher.yaml) look for it. Space
+# needed while unpacking is download + unpacked size (Cube: about 150 GB, Reacher: 125 GB, Push-T: 60 GB); the download is deleted afterwards unless
 # KEEP_TAR=1. Safe to re-run: a finished download or extraction is skipped, an interrupted download resumes.
 #
-# Cube and Push-T are big: run them inside tmux/screen so a dropped connection does not kill it. Unpacking
+# Cube, Reacher and Push-T are big: run them inside tmux/screen so a dropped connection does not kill it. Unpacking
 # 46-102 GB is several minutes of CPU; to keep that off the login node, download only and unpack in a small CPU job (the unpack
 # step needs no internet):
 #   DOWNLOAD_ONLY=1 bash scripts/download_lewm_data_rorqual.sh cube
@@ -31,7 +32,8 @@ case "$DATASET" in
     tworoom) HF_REPO="quentinll/lewm-tworooms"; TAR_NAME="tworoom.tar.zst";            H5_REL="tworoom.h5" ;;
     cube)    HF_REPO="quentinll/lewm-cube";     TAR_NAME="cube_single_expert.tar.zst"; H5_REL="ogbench/cube_single_expert.h5" ;;
     pusht)   HF_REPO="quentinll/lewm-pusht";    TAR_NAME="pusht_expert_train.h5.zst";  H5_REL="pusht_expert_train.h5" ;;
-    *) echo "usage: bash scripts/download_lewm_data_rorqual.sh tworoom|cube|pusht"; exit 1 ;;
+    reacher) HF_REPO="quentinll/lewm-reacher";  TAR_NAME="reacher.tar.zst";            H5_REL="reacher.h5" ;;
+    *) echo "usage: bash scripts/download_lewm_data_rorqual.sh tworoom|cube|pusht|reacher"; exit 1 ;;
 esac
 
 REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"

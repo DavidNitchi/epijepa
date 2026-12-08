@@ -20,7 +20,7 @@ Run from the repo root (stdlib only, any python >= 3.8):
   python3 scripts/results_table.py outs/*.out path/to/epiwm-tworoom-28279126_*.out   # explicit logs
 
 Run names (scripts/train_epiwm_rorqual.sh): <prefix>_<arm>_s<seed>[_w<lambda>][_ho][_noise<d>][_stale<p>][_<tag>]
-  prefix tw -> tworoom, cube -> cube, pusht -> pusht, scene -> scene; lambda defaults to 0.03 for the epi arms
+  prefix tw -> tworoom, cube -> cube, pusht -> pusht, scene -> scene, reacher -> reacher; lambda defaults to 0.03 for the epi arms
   (sigreg has none). <d> is the distractor spec: 28, s12 (per-frame noise), wood, woodcube (static background),
   rect2, rect<N> (CF-JEPA's sliding rectangles).
   _stale<p> marks the stale-noise training augmentation (train.py stale_noise=<p>); it is part of the method
@@ -39,13 +39,13 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-ENV_OF_PREFIX = {"tw": "tworoom", "cube": "cube", "pusht": "pusht", "scene": "scene"}
-FINAL_STEPS = {"tworoom": 30000, "cube": 60000, "pusht": 60000, "scene": 60000}
+ENV_OF_PREFIX = {"tw": "tworoom", "cube": "cube", "pusht": "pusht", "scene": "scene", "reacher": "reacher"}
+FINAL_STEPS = {"tworoom": 30000, "cube": 60000, "pusht": 60000, "scene": 60000, "reacher": 60000}
 ARMS = ("latent_delta", "latent_skip", "latent_act", "latent", "frame", "next", "sigreg")  # longer names before latent for the regex
 DEFAULT_LAMBDA = "0.03"
 
 RUN_RE = re.compile(
-    r"^(?P<prefix>tw|cube|pusht|scene)_(?P<arm>" + "|".join(ARMS) + r")_s(?P<seed>\d+)"
+    r"^(?P<prefix>tw|cube|pusht|scene|reacher)_(?P<arm>" + "|".join(ARMS) + r")_s(?P<seed>\d+)"
     r"(?:_w(?P<lam>[0-9.eE+-]+?))?(?P<ho>_ho)?(?:_noise(?P<noise>[A-Za-z0-9]+))?(?:_stale(?P<stale>[0-9.]+(?:c[0-9.]+)?))?"
     r"(?:_(?P<tag>.+))?$"
 )
@@ -53,7 +53,7 @@ RESULT_RE = re.compile(
     r"RESULT run=(?P<run>\S+) checkpoint=(?P<ckpt>\S+) n=(?P<n>\d+) success=(?P<succ>[0-9.]+)%"
     r"(?:[ \t]+distractor=(?P<dist>\S+))?(?:[ \t]+starts=(?P<starts>\S+))?"
 )
-RANDOM_RE = re.compile(r"^(?P<prefix>tw|cube|pusht|scene)_random$")  # the random-policy floor
+RANDOM_RE = re.compile(r"^(?P<prefix>tw|cube|pusht|scene|reacher)_random$")  # the random-policy floor
 
 
 def ckpt_step(label: str) -> int:

@@ -8,6 +8,7 @@
 #   FIX="act skip" bash scripts/launch_background_fixes.sh        # also the skip-frame target
 #   FIX=stale CONDITIONS=wood bash scripts/launch_background_fixes.sh     # the stale-noise augmentation
 #   CONDITIONS="rect2 wood clean s12" bash scripts/launch_background_fixes.sh   # also per-frame noise
+#   ENV_NAME=reacher bash scripts/launch_background_fixes.sh      # Reacher: 3 lambdas x (rectangles, clean) = 6 runs
 #   ENV_NAME=cube CONDITIONS="wood clean" bash scripts/launch_background_fixes.sh   # Cube (wood = woodcube there)
 #   SEEDS="3072 2 3" bash scripts/launch_background_fixes.sh      # three seeds
 #   STEPS=54000 RUN_TAG=e10 bash scripts/launch_background_fixes.sh   # CF-JEPA's training length (10 epochs); the tag
@@ -34,20 +35,28 @@
 #          change within the window with per-frame noise. STALE_PS (default "0.5 0.75") x in-sample / held-out.
 #          It did not help on TwoRoom with wood (about 30%, as without it).
 #
-# Conditions: rect2 = CF-JEPA's two sliding rectangles (TwoRoom only; rect<N>, or rect2s5 for the speed per model
-# step), wood = static per-episode background, clean, s12 / 28 = per-frame noise. Reference numbers on TwoRoom:
-#   rectangles, N = 2 (CF-JEPA Table III):  LeWM 0.33   SMWM (inverse dynamics) 0.98   CF-JEPA 0.95
-#   wood (MotionJEPA):                      LeWM 28.8   inverse-dynamics regulariser 100
-#   here, plain latent score: wood about 30; clean 98.3 and per-frame noise 99.7 at lambda 0.1
-# Nothing in this file has a trained result for latent_act yet: the evidence is the score on synthetic latents.
+# Conditions: rect2 = CF-JEPA's two sliding rectangles (TwoRoom and Reacher; rect<N>, or rect2s5 for the speed per
+# model step), wood = static per-episode background, clean, s12 / 28 = per-frame noise. Reference numbers:
+#   TwoRoom, rectangles N = 2 (CF-JEPA Table III):  LeWM 0.33   SMWM (inverse dynamics) 0.98   CF-JEPA 0.95
+#   TwoRoom, wood (MotionJEPA):                     LeWM 28.8   inverse-dynamics regulariser 100
+#   Reacher (CF-JEPA Table III):  no distractors    LeWM 0.86   SMWM 0.66   CF-JEPA 0.61
+#                                 rectangles N = 2  LeWM 0.07   SMWM 0.10   CF-JEPA 0.48
+#   here, TwoRoom, plain latent score: wood about 30; clean 98.3 and per-frame noise 99.7 at lambda 0.1
+#   here, TwoRoom, latent_act held-out, one seed, 200 starts: rectangles 99.5 (lambda 1) and 98.0 (lambda 3), but
+#     collapsed (effective rank under 2, 31-39%) at lambda 0.03-0.3; clean 99.5 (0.1) and 100 (0.3), collapsed at 0.03.
+#     So the sweep starts at 0.3 on a new environment.
 
 set -eo pipefail
 
 ENV_NAME="${ENV_NAME:-tworoom}"
 FIX="${FIX:-act}"
-CONDITIONS="${CONDITIONS:-rect2 wood clean}"
 SEEDS="${SEEDS:-3072}"
-SWEEP="${WEIGHTS:-0.1 0.3 1 3}"
+if [ "$ENV_NAME" = reacher ]; then
+    CONDITIONS="${CONDITIONS:-rect2 clean}"   # no static-background mask is wired up for Reacher
+    SWEEP="${WEIGHTS:-0.3 1 3}"
+fi
+SWEEP="${SWEEP:-${WEIGHTS:-0.1 0.3 1 3}}"
+CONDITIONS="${CONDITIONS:-rect2 wood clean}"
 STALE_PS="${STALE_PS:-0.5 0.75}"
 HELDOUTS="${HELDOUTS:-0 1}"          # skip and stale: 0 = in-sample score, 1 = held-out. act is always held-out
 NSEEDS=$(echo $SEEDS | wc -w)
@@ -57,7 +66,8 @@ case "$ENV_NAME" in
     tworoom) SCRIPT="$DIR/train_epiwm_rorqual.sh";       LATENT_W="${LATENT_W:-0.1}";  WOOD=wood ;;
     cube)    SCRIPT="$DIR/train_epiwm_cube_rorqual.sh";  LATENT_W="${LATENT_W:-0.03}"; WOOD=woodcube ;;
     pusht)   SCRIPT="$DIR/train_epiwm_pusht_rorqual.sh"; LATENT_W="${LATENT_W:-0.1}";  WOOD=wood ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht)"; exit 1 ;;
+    reacher) SCRIPT="$DIR/train_epiwm_reacher_rorqual.sh"; LATENT_W="${LATENT_W:-0.1}"; WOOD="" ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht reacher)"; exit 1 ;;
 esac
 mkdir -p outs
 
@@ -70,8 +80,9 @@ submit() {  # submit <array size> <exports>
 for COND in $CONDITIONS; do
     case "$COND" in
         clean) D="" ;;
-        wood)  D="DISTRACTOR=$WOOD," ;;
-        rect*) [ "$ENV_NAME" = tworoom ] || { echo "ERROR: the sliding rectangles are only set up for tworoom"; exit 1; }
+        wood)  [ -n "$WOOD" ] || { echo "ERROR: no static-background mask is wired up for $ENV_NAME"; exit 1; }
+               D="DISTRACTOR=$WOOD," ;;
+        rect*) [ "$ENV_NAME" = tworoom ] || [ "$ENV_NAME" = reacher ] || { echo "ERROR: the sliding rectangles are only set up for tworoom and reacher"; exit 1; }
                D="DISTRACTOR=$COND," ;;
         s12|28) D="DISTRACTOR=$COND," ;;
         *) echo "ERROR: unknown condition '$COND' (rect2 wood clean s12 28)"; exit 1 ;;

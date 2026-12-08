@@ -273,5 +273,20 @@ for j, step in enumerate((40, 45, 50, 55)):   # each frame of a window shows the
     assert np.array_equal(sample["pixels"][j].permute(1, 2, 0).numpy(), two(white, 9, step)[0])
 c3 = train.load_cfg(base + ["distractor=rect2"])
 assert is_rect(c3.distractor) and not is_wood(c3.distractor) and not is_rect("s12") and not is_rect("wood")
+# Reacher's rule for what stays in front: the floor is blue, the arm is not
+from distractor import rect_env  # noqa: E402
+
+assert [rect_env(n) for n in ("tworoom.h5", "/scratch/tworoom_runs/datasets/reacher.h5", "swm/TwoRoom-v1", "swm/ReacherDMControl-v0")] \
+    == ["tworoom", "reacher", "tworoom", "reacher"]
+warm = EdgeRects("rect1", seed=7, env="reacher")
+floor = np.tile(np.array([40, 80, 115], np.uint8), (224, 224, 1))
+arm = floor.copy()
+arm[:, 20:24] = arm[20:24] = arm[:, 200:204] = arm[200:204] = [250, 200, 90]         # yellow lines through all four edge bands
+seen = np.zeros((224, 224), bool)
+for step in range(0, 224, 3):
+    out = warm(arm[None], 0, step)[0]
+    changed = (out != arm).any(-1); seen |= changed
+    assert changed.sum() >= 49 * 18 - 8 * 49 and (arm[changed] == floor[0, 0]).all(), "only floor pixels are covered: the arm stays in front"
+assert seen.sum() > 0.8 * 49 * 224
 print("moving distractors ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

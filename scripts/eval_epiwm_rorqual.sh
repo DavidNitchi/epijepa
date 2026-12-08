@@ -66,7 +66,9 @@ case "$ENV_NAME" in
              DEFAULT_STEPS=60000; DEFAULT_PARALLEL=200; PREFIX=pusht; DEFAULT_NONTRIVIAL="" ;;
     scene)   EVAL_CFG=scene.yaml;   RESULTS_FILE=ogb_scene_results.txt; H5_REL="ogbench/scene_play.h5"
              DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50;  PREFIX=scene; DEFAULT_NONTRIVIAL="200" ;;
-    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene)"; exit 1 ;;
+    reacher) EVAL_CFG=reacher.yaml; RESULTS_FILE=dmc_results.txt;      H5_REL="reacher.h5"
+             DEFAULT_STEPS=60000; DEFAULT_PARALLEL=50;  PREFIX=reacher; DEFAULT_NONTRIVIAL="" ;;
+    *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene reacher)"; exit 1 ;;
 esac
 STEPS="${STEPS:-$DEFAULT_STEPS}"
 EVAL_SETS="${EVAL_SETS:-50 200}"
@@ -75,7 +77,7 @@ CHUNK=50                             # starts per chunk for sets larger than MAX
 MAX_PARALLEL="${MAX_PARALLEL:-$DEFAULT_PARALLEL}"
 DISTRACTOR="${DISTRACTOR:-0}"        # on observation and goal images: 28 = corner patch, s12 = scattered cells (per-frame
                                      # noise); wood / woodcube = static per-episode background; rect2 / rect<N> =
-                                     # CF-JEPA's sliding rectangles (TwoRoom); 0 = off
+                                     # CF-JEPA's sliding rectangles (TwoRoom, Reacher); 0 = off
 EXTRA_ARGS=(); D_NOTE=""
 if [ "$DISTRACTOR" != 0 ]; then EXTRA_ARGS=("+distractor=$DISTRACTOR"); D_NOTE="distractor=$DISTRACTOR"; fi
 

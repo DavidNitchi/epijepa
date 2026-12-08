@@ -28,7 +28,11 @@ eval:
   goal_offset_steps: 25
   eval_budget: 50
   img_size: 224
-  dataset_name: dmc/reacher_random
+  dataset_name: reacher  # [EpiWM] LeWM's released file (quentinll/lewm-reacher) unpacks to reacher.h5; upstream had dmc/reacher_random
+  # [EpiWM] largest mean abs difference (0-255) allowed between a simulator frame and the dataset frame of the same
+  # state. With eval.py's floor fix (CheckedWorld.match_dataset_rendering) software rendering gives about 3: a
+  # smooth shading difference. Without it the floor is one colour and the difference is 20.
+  render_check: 6.0
   callables:
     # -- set state
     - method: set_state

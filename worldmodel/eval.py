@@ -14,7 +14,7 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
-from distractor import EdgeRects, EpisodeWood, NoisePatch, is_rect, is_wood  # [EpiWM addition]
+from distractor import EdgeRects, EpisodeWood, NoisePatch, is_rect, is_wood, rect_env  # [EpiWM addition]
 
 
 class CheckedWorld(swm.World):
@@ -30,7 +30,24 @@ class CheckedWorld(swm.World):
 
     render_tol = None
 
+    def match_dataset_rendering(self):
+        """Reacher only. LeWM's Reacher frames show DeepMind Control's floor as four alternating quadrants: the
+        2 x 2 checker texture laid once over the 0.6 m arena. The same model under the MuJoCo this repo pins (3.14)
+        renders that floor in ONE colour, because the floor material's `texuniform` flag is now honoured for
+        planes, so half of every simulator frame would differ from every frame the model was trained on by about
+        27 grey levels (mean difference 20 against under 3 once fixed). Clearing the flag on the compiled model
+        restores the dataset's look; the render check below measures what is left."""
+        import mujoco
+        for env in self.envs.envs:
+            physics = getattr(getattr(env.unwrapped, "env", None), "physics", None)
+            if physics is None or "Reacher" not in type(env.unwrapped).__name__:
+                continue
+            grid = mujoco.mj_name2id(physics.model.ptr, mujoco.mjtObj.mjOBJ_MATERIAL, "grid")
+            if grid >= 0:
+                physics.model.mat_texuniform[grid] = 0
+
     def _run(self, *args, **kwargs):
+        self.match_dataset_rendering()
         if self.render_tol is not None:
             diff = []
             for i, env in enumerate(self.envs.envs):
@@ -188,7 +205,8 @@ def run(cfg: DictConfig):
                                 wood=EpisodeWood(cfg.distractor, seed=cfg.seed))
         elif is_rect(cfg.get("distractor", 0)):  # [EpiWM addition]
             policy = RectPolicy(solver=solver, config=config, process=process, transform=transform,
-                                rects=EdgeRects(cfg.distractor, seed=cfg.seed), goal_offset=cfg.eval.goal_offset_steps)
+                                rects=EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(cfg.world.env_name)),
+                                goal_offset=cfg.eval.goal_offset_steps)
         else:
             policy = swm.policy.WorldModelPolicy(
                 solver=solver, config=config, process=process, transform=transform

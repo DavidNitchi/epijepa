@@ -113,6 +113,18 @@ def is_rect(spec):
     return str(spec).startswith("rect")
 
 
+def assets_dir(assets=None):
+    return Path(assets or os.environ.get("EPIWM_WOOD_DIR") or Path(os.environ.get("STABLEWM_HOME", ".")) / "assets" / "wood")
+
+
+def static_background(name, assets=None):
+    """MotionJEPA's `<name>_static_background.npy`: what each pixel of that environment's frames shows when nothing
+    is in front of it (int16 `[H, W, 3]`, negative where there is no such value). cube, reacher."""
+    path = assets_dir(assets) / f"{name}_static_background.npy"
+    assert path.exists(), f"{path.name} missing; run scripts/download_wood_assets_rorqual.sh on a login node (looked in {path.parent})"
+    return np.load(path, allow_pickle=False).astype(np.int16)
+
+
 class EpisodeWood:
     """Callable on raw uint8 frames, numpy or torch, channels last `[..., H, W, 3]` or first `[..., 3, H, W]`.
 
@@ -126,16 +138,11 @@ class EpisodeWood:
 
         spec = str(spec)
         assert is_wood(spec) and (spec == "wood" or spec[4:].isalnum()), f"bad distractor spec {spec!r}: use wood or wood<name> (e.g. woodcube)"
-        root = Path(assets or os.environ.get("EPIWM_WOOD_DIR") or Path(os.environ.get("STABLEWM_HOME", ".")) / "assets" / "wood")
-        hint = f"missing; run scripts/download_wood_assets_rorqual.sh on a login node (looked in {root})"
-        assert (root / "wood_texture.png").exists(), f"wood_texture.png {hint}"
+        root = assets_dir(assets)
+        assert (root / "wood_texture.png").exists(), f"wood_texture.png missing; run scripts/download_wood_assets_rorqual.sh on a login node (looked in {root})"
         with Image.open(root / "wood_texture.png") as im:
             self.texture = np.asarray(im.convert("RGB"))
-        self.background = None
-        if spec != "wood":
-            path = root / f"{spec[4:]}_static_background.npy"
-            assert path.exists(), f"{path.name} {hint}"
-            self.background = np.load(path, allow_pickle=False).astype(np.int16)
+        self.background = None if spec == "wood" else static_background(spec[4:], assets)
         self.spec, self.seed = spec, int(seed)
 
     def origin(self, episode, h, w):
@@ -304,28 +311,46 @@ class StaleNoise:
 #     it crosses (visible in their Fig. 3, Cube panel). Direction is random.
 #   * Colours are drawn from the green-to-teal family that all eight rectangles of their Fig. 3 belong to
 #     (G 140-230, R from 30 to at most G - 40, B from 15 to at most G + 10), not from all RGB.
-#   * "Not occluded" on TwoRoom, where the agent can be anywhere, including the 49-px band along the edges (its
-#     centre is there in a quarter of the dataset's frames): the rectangle is drawn UNDER the agent. TwoRoom's
-#     agent is pure red blended into white, so its opacity can be read off the frame as (R - max(G, B)) / 255 and
-#     the agent re-composited over the rectangle. Walls are covered, as in their figure. Other environments need
-#     their own rule (which edges are free); this class implements TwoRoom's.
+#   * "Not occluded": in the datasets used here the task does enter the 49-px band along the edges (TwoRoom's
+#     agent has its centre there in a quarter of the frames; Reacher's arm or target is there in half of them),
+#     so the rectangles are drawn UNDER the task, by a rule per environment (RECT_ENVS):
+#       tworoom  the agent is pure red blended into white, so its opacity can be read off the frame as
+#                (R - max(G, B)) / 255 and the agent re-composited over the rectangle. Walls are covered, as in
+#                their figure.
+#       reacher  the arena floor is blue (R - B between -94 and -48 over the dataset's frames) and the arm is
+#                yellow to orange (R > B), so the arm's opacity is taken as (R - B + 45) / 40, clipped to 0..1,
+#                and the frame's own pixel is kept in front at that opacity. (The dataset renders no target.)
+#     Other environments need their own entry.
+
+RECT_ENVS = {"tworoom": "red", "reacher": "warm"}
+
+
+def rect_env(name):
+    """The RECT_ENVS key for a dataset file or environment id (tworoom.h5, /tmp/x/reacher.h5, swm/TwoRoom-v1, ...)."""
+    base = Path(str(name)).name.lower()
+    hits = [k for k in RECT_ENVS if k in base]
+    assert len(hits) == 1, f"the sliding rectangles are set up for {sorted(RECT_ENVS)}; cannot tell which of them {name!r} is"
+    return hits[0]
 
 
 class EdgeRects:
     """Callable on raw uint8 frames, numpy or torch, channels last `[n, H, W, 3]` or first `[n, 3, H, W]`.
 
     `episode` and `step` are one value for all frames or one per frame. spec: rect<N> or rect<N>s<stride>, N
-    rectangles moving v px per `stride` dataset frames (stride 1 = per environment step).
+    rectangles moving v px per `stride` dataset frames (stride 1 = per environment step). `env` (a RECT_ENVS key,
+    see `rect_env`) selects what stays in front of the rectangles.
     """
 
     DEPTH, WIDTH, SPEED = 49, (18, 36), (3.0, 18.0)   # px into the frame; px along the edge; px per step
 
-    def __init__(self, spec="rect2", seed=0):
+    def __init__(self, spec="rect2", seed=0, env="tworoom"):
         body = str(spec)[len("rect"):]
         assert is_rect(spec) and body and body.replace("s", "", 1).isdigit(), f"distractor spec {spec!r}: expected rect<N> or rect<N>s<stride>"
         n, _, stride = body.partition("s")
         self.n, self.stride, self.seed, self.spec = int(n), int(stride or 1), int(seed), str(spec)
         assert self.n >= 1 and self.stride >= 1, spec
+        assert env in RECT_ENVS, f"the sliding rectangles are set up for {sorted(RECT_ENVS)}, not {env!r}"
+        self.env, self.keep = env, RECT_ENVS[env]
 
     def rects(self, episode, size=224):
         """The episode's rectangles: rows of (edge 0-3 = top, bottom, left, right; width; start; velocity; r, g, b)."""
@@ -341,7 +366,12 @@ class EdgeRects:
         """One channels-last uint8 frame -> a new frame with the episode's rectangles where they are at `step`."""
         h, w = frame.shape[:2]
         assert h == w, "EdgeRects assumes square frames"
-        alpha = (frame[..., :1].astype(np.float32) - frame[..., 1:].max(-1, keepdims=True)).clip(0, 255) / 255.0  # agent opacity
+        if self.keep == "red":     # the agent, at its opacity, as pure red
+            alpha = (frame[..., :1].astype(np.float32) - frame[..., 1:].max(-1, keepdims=True)).clip(0, 255) / 255.0
+            front = np.broadcast_to(np.array([255.0, 0.0, 0.0], np.float32), frame.shape)
+        else:                      # "warm": whatever is not the blue floor, as it is
+            alpha = ((frame[..., :1].astype(np.float32) - frame[..., 2:] + 45.0) / 40.0).clip(0, 1)
+            front = frame.astype(np.float32)
         out = frame.copy()
         along = np.arange(w)
         for edge, width, start, vel, *colour in self.rects(episode, w):
@@ -350,7 +380,7 @@ class EdgeRects:
             band = slice(0, self.DEPTH) if edge in (0, 2) else slice(h - self.DEPTH, h)
             region = (band, cover) if edge < 2 else (cover, band)         # top/bottom: rows = band; left/right: cols = band
             a = alpha[region]
-            out[region] = np.rint(a * np.array([255.0, 0.0, 0.0]) + (1 - a) * np.array(colour, np.float32)).astype(np.uint8)
+            out[region] = np.rint(a * front[region] + (1 - a) * np.array(colour, np.float32)).astype(np.uint8)
         return out
 
     def __call__(self, frames, episode, step):

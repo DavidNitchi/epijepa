@@ -47,8 +47,9 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            episodes (distractor.EpisodeWood, MotionJEPA's protocol): predictable in time, irrelevant to the task.
            Evaluate such a model with `eval.py ... +distractor=<same>`.
            distractor=rect2 draws CF-JEPA's moving distractors instead: 2 coloured rectangles per episode sliding
-           along the frame edges at a constant speed (distractor.EdgeRects; rect<N> for N of them). They are
-           predictable in time to the degree one frame reveals their speed, and no action moves them.
+           along the frame edges at a constant speed (distractor.EdgeRects; rect<N> for N of them; TwoRoom and
+           Reacher). They are predictable in time to the degree one frame reveals their speed, and no action
+           moves them.
   Stale noise: stale_noise=0.5 (any arm; a training augmentation, never applied in evaluation). On each frame, with
            that probability, every 14-px cell showing only what stayed put through the sample's window is filled
            with random grey, redrawn per frame (distractor.StaleNoise). Static content then comes and goes
@@ -93,7 +94,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
-from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood  # noqa: E402
+from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood, rect_env  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -191,7 +192,7 @@ def main():
         if is_wood(cfg.distractor):  # static background (distractor.EpisodeWood)
             transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
         else:  # CF-JEPA's sliding rectangles (distractor.EdgeRects)
-            transforms += [RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed), ep_col)]
+            transforms += [RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed, env=rect_env(name)), ep_col)]
     if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
         transforms += [StaleNoise(cfg.stale_noise, cfg.stale_cells)]
     transforms += [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
