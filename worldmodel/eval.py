@@ -14,7 +14,7 @@ from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
-from distractor import EpisodeWood, NoisePatch, is_wood  # [EpiWM addition]
+from distractor import EdgeRects, EpisodeWood, NoisePatch, is_rect, is_wood  # [EpiWM addition]
 
 
 class CheckedWorld(swm.World):
@@ -63,6 +63,35 @@ class WoodPolicy(swm.policy.WorldModelPolicy):
         return super()._prepare_info(info_dict)
 
 
+class RectPolicy(swm.policy.WorldModelPolicy):
+    """[EpiWM addition] Planner whose observations and goal image get CF-JEPA's sliding rectangles (+distractor=rect<N>),
+    on the raw frames, as train.py applies them (distractor.EdgeRects): one set of rectangles per dataset episode,
+    each frame showing them where they are at its own step. The observation is `start + k` after k environment
+    steps (get_action is called once per step); the goal image is the dataset frame `goal_offset` steps after the
+    start, so its rectangles have moved on from where the first observation shows them."""
+
+    def __init__(self, *args, rects=None, goal_offset=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rects, self.goal_offset, self._key, self._t = rects, int(goal_offset), None, 0
+
+    def _prepare_info(self, info_dict):
+        first = lambda k: np.asarray(info_dict[k]).reshape(len(info_dict[k]), -1)[:, 0]  # constant over the history axis
+        ep_key = "goal_ep_idx" if "goal_ep_idx" in info_dict else "goal_episode_idx"
+        assert ep_key in info_dict and "goal_step_idx" in info_dict, "the rectangles need the dataset's episode and step_idx columns"
+        ep, goal_step = first(ep_key), first("goal_step_idx")
+        key = (ep.tobytes(), goal_step.tobytes())
+        if key != self._key:  # a new set of starts: the clock restarts
+            self._key, self._t = key, 0
+        info_dict = dict(info_dict)
+        pix, goal = np.asarray(info_dict["pixels"]), np.asarray(info_dict["goal"])
+        assert pix.ndim == 5 and pix.shape[1] == 1, f"distractor=rect* expects one observation frame per step, got {pix.shape}"
+        now = goal_step - self.goal_offset + self._t
+        info_dict["pixels"] = np.stack([self.rects(pix[i], ep[i], now[i]) for i in range(len(pix))])
+        info_dict["goal"] = np.stack([self.rects(goal[i], ep[i], goal_step[i]) for i in range(len(goal))])
+        self._t += 1
+        return super()._prepare_info(info_dict)
+
+
 def img_transform(cfg):
     steps = [
         transforms.ToImage(),
@@ -72,7 +101,7 @@ def img_transform(cfg):
     ]
     # [EpiWM addition] optional +distractor=<spec>: the same per-frame noise as train.py's distractor=<spec> (28 =
     # corner patch, s12 = 12 scattered cells), drawn independently for every observation and goal image.
-    if cfg.get("distractor") and not is_wood(cfg.distractor):  # the wood background is applied by WoodPolicy instead
+    if cfg.get("distractor") and not is_wood(cfg.distractor) and not is_rect(cfg.distractor):  # those two are applied by WoodPolicy / RectPolicy
         steps.append(NoisePatch(cfg.distractor))
     transform = transforms.Compose(steps)
     return transform
@@ -157,6 +186,9 @@ def run(cfg: DictConfig):
         if is_wood(cfg.get("distractor", 0)):  # [EpiWM addition]
             policy = WoodPolicy(solver=solver, config=config, process=process, transform=transform,
                                 wood=EpisodeWood(cfg.distractor, seed=cfg.seed))
+        elif is_rect(cfg.get("distractor", 0)):  # [EpiWM addition]
+            policy = RectPolicy(solver=solver, config=config, process=process, transform=transform,
+                                rects=EdgeRects(cfg.distractor, seed=cfg.seed), goal_offset=cfg.eval.goal_offset_steps)
         else:
             policy = swm.policy.WorldModelPolicy(
                 solver=solver, config=config, process=process, transform=transform

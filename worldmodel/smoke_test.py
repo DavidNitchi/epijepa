@@ -52,19 +52,20 @@ out = model.encode(batch)
 emb = out["emb"].float()
 l_pred = (model.predict(emb[:, :H], out["act_emb"][:, :H]).float() - emb[:, P:]).pow(2).mean()
 for target, detach in (("frame", False), ("next", False), ("latent", False), ("latent", True), ("latent_delta", False),
-                       ("latent_skip", False), ("latent_skip", True)):
+                       ("latent_skip", False), ("latent_skip", True), ("latent_act", False), ("latent_act", True)):
     rows = train.reg_rows(emb, batch["pixels"], batch["action"], target)
     if target.startswith("latent"):
-        s = latent_dynamics_epiplexity(*rows, lat, detach)
+        s = latent_dynamics_epiplexity(*rows, lat, detach, centre_actions=target == "latent_act")
     else:
         s = (dynamics_epiplexity if target == "next" else epiplexity)(*rows, cnn)
     g = torch.autograd.grad(s, emb, retain_graph=True)[0].abs().sum(-1).mean(0)  # gradient per frame index
     assert torch.isfinite(s) and s > 0 and torch.isfinite(g).all(), target
     want = dict(frame=[1, 1, 1, 1], next=[1, 1, 1, 0], latent=[0 if detach else 1, 1, 1, 1], latent_delta=[1, 1, 1, 1],
-                latent_skip=[1, 1, 1, 1])[target]  # skip: frames 0, 1 are subtracted, 2, 3 are targets, 1, 2 are inputs
+                latent_skip=[1, 1, 1, 1],  # skip: frames 0, 1 are subtracted, 2, 3 are targets, 1, 2 are inputs
+                latent_act=[1, 1, 1, 1])[target]
     assert [int(v > 0) for v in g] == want, (target, detach, g)
     if target.startswith("latent"):
-        sh = latent_dynamics_epiplexity(*rows, lat, detach, heldout=True)
+        sh = latent_dynamics_epiplexity(*rows, lat, detach, heldout=True, centre_actions=target == "latent_act")
     else:
         sh = (dynamics_epiplexity if target == "next" else epiplexity)(*rows, cnn, heldout=True)
     gh = torch.autograd.grad(sh, emb, retain_graph=True)[0]
@@ -88,40 +89,64 @@ s_noise, s_struct = float(heldout_score(noise, h)), float(heldout_score(structur
 assert abs(s_noise) < 0.05 * s_struct, (s_noise, s_struct)
 print(f"held-out score: noise {s_noise:.1f} vs readable structure {s_struct:.1f}")
 
-# what the skip-frame target is for, at the training sizes (128 windows of 4 frames, 192 dims): content that is
-# constant within a window earns exactly nothing however it is mixed into the dimensions, and per-frame noise earns
-# ~nothing under held-out scoring, while a state that moves with the action is paid. target=latent pays most for
-# the static content, target=latent_delta for the noise. One batch of the held-out score is a noisy estimate
-# (about +-3 bits here), so the comparisons are on the mean of four.
+# What the targets pay for, at the training sizes (128 windows of 4 frames, 192 dims), held-out scoring, on latents
+# whose every dimension mixes the content (random rotation). Content: a 2-d state that moves with the action; a
+# static background (constant within a window); per-frame noise; a "mover" that changes on its own, the same way
+# whatever the action (a phase advancing 0.5 rad per step).
+#   latent        pays most for the static content, and for the mover
+#   latent_delta  pays for the noise (its target contains a copy of the input)
+#   latent_skip   static content earns exactly 0 and noise ~0, but the mover is paid more than the state
+#   latent_act    only what the action changes is paid: static, noise and the mover all earn ~0
+# One batch of the held-out score is a noisy estimate (about +-3 bits here), so the comparisons are on the mean of four.
 def synthetic(kind, seed, B=128, T=4, D=192, A=10):
     g = torch.Generator().manual_seed(seed)
     act = torch.randn(B, T, A, generator=g)
     pos = torch.cumsum(torch.cat([torch.rand(B, 1, 2, generator=g) * 2 - 1, 0.1 * act[:, :-1, :2]], 1), 1)   # s' = s + 0.1 a
-    state = torch.tanh(pos @ (1.5 * torch.randn(2, D, generator=g)) + torch.randn(D, generator=g))
+    code = lambda x: torch.tanh(x @ (1.5 * torch.randn(x.shape[-1], D, generator=g)) + torch.randn(D, generator=g))
+    state = code(pos)
     static = (torch.randn(B, 1, 16, generator=g) @ torch.randn(16, D, generator=g)).expand(B, T, D)
     noise = torch.randn(B, T, D, generator=g)
-    z = torch.cat(dict(state=[state], static=[static], noise=[noise], state_static=[state[..., :96], static[..., :96]],
-                       state_noise=[state[..., :96], noise[..., :96]])[kind], -1)
+    phase = torch.rand(B, 1, generator=g) * 6.2832 + 0.5 * torch.arange(T)
+    mover = code(torch.stack([phase.cos(), phase.sin()], -1))
+    z = torch.cat(dict(state=[state], static=[static], noise=[noise], mover=[mover],
+                       state_static=[state[..., :96], static[..., :96]], state_noise=[state[..., :96], noise[..., :96]],
+                       state_mover=[state[..., :96], mover[..., :96]])[kind], -1)
     z = (z - z.mean((0, 1))) / z.std((0, 1)).clamp_min(1e-6)
     return z @ torch.linalg.qr(torch.randn(D, D, generator=g))[0], act   # rotated: every dimension mixes everything
 
 lat10 = LatentReservoir(192, 10, 192, cfg.loss.epi.reservoir_seed).eval()
 table = {}
 with torch.no_grad():
-    for kind in ("state", "state_static", "static", "state_noise", "noise"):
+    for kind in ("state", "state_static", "state_noise", "state_mover", "static", "noise", "mover"):
         table[kind] = {}
-        for t in ("latent", "latent_delta", "latent_skip"):
-            vals = [latent_dynamics_epiplexity(*train.reg_rows(zk, None, ak, t), lat10, heldout=True)
+        for t in ("latent", "latent_delta", "latent_skip", "latent_act"):
+            vals = [latent_dynamics_epiplexity(*train.reg_rows(zk, None, ak, t), lat10, heldout=True, centre_actions=t == "latent_act")
                     for zk, ak in (synthetic(kind, seed) for seed in range(4))]
             table[kind][t] = float(torch.stack(vals).mean())
         print(f"held-out score of {kind:12s} latents: " + "  ".join(f"{t}={v:7.2f}" for t, v in table[kind].items()))
 skip = {k: v["latent_skip"] for k, v in table.items()}
 assert abs(skip["static"]) < 1e-3 * skip["state"], skip
 assert abs(skip["noise"]) < 0.5 * skip["state"] and skip["state_noise"] < skip["state"], skip
-assert 0 < skip["state_static"] < skip["state"], skip
+assert 0 < skip["state_static"] < skip["state"] < skip["mover"], skip
 assert table["state_static"]["latent"] > table["state"]["latent"], "the plain latent target is expected to prefer static content"
 assert table["noise"]["latent_delta"] > table["state"]["latent_delta"], "latent_delta is expected to pay for noise"
 print("skip-frame target ok")
+act = {k: v["latent_act"] for k, v in table.items()}
+assert abs(act["static"]) < 1e-3 * act["state"], act
+assert max(abs(act["noise"]), abs(act["mover"])) < 0.4 * act["state"], act
+assert all(0 < act[k] < act["state"] for k in ("state_static", "state_noise", "state_mover")), act
+# in-sample, the same score pays for whatever varies: that is why latent_act runs held-out
+zk, ak = synthetic("noise", 0)
+with torch.no_grad():
+    s_in = float(latent_dynamics_epiplexity(*train.reg_rows(zk, None, ak, "latent_act"), lat10, centre_actions=True))
+assert s_in > 5 * act["state"], (s_in, act)
+# centred features: averaged over the actions of their half of the batch they vanish, row by row
+from epiplexity import action_centred  # noqa: E402
+zt, at, _ = train.reg_rows(zk, None, ak, "latent_act")
+hc, n = action_centred(lat10, zt, at), len(zt) // 2
+i = 5; allpairs = lat10(zt[i:i + 1].expand(n, -1), at[:n])
+assert torch.allclose(hc[i], lat10(zt[i:i + 1], at[i:i + 1])[0] - allpairs.mean(0), atol=1e-5)
+print(f"action-centred score ok (in-sample it would pay {s_in:.0f} bits for noise)")
 (l_pred - cfg.loss.epi.weight * s / float(s.detach())).backward()
 assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 # noise distractor: one independent patch per frame, nothing else touched, same call in train and eval layouts
@@ -205,4 +230,48 @@ assert (out_t[0, :, 100:120, 40:60] == chw[0, :, 100:120, 40:60]).float().mean()
 c2 = train.load_cfg(base + ["stale_noise=0.5"])
 assert (c2.stale_noise, c2.stale_cells) == (0.5, 1.0) and train.load_cfg(base).stale_noise == 0
 print("stale noise ok")
+# moving distractors (CF-JEPA's sliding rectangles): 49 px deep from an edge, 18-36 px wide, constant speed of
+# 3-18 px per step along the edge with wrap-around, one set per episode, placed by (episode, step) alone
+from distractor import EdgeRects, RectFrames, is_rect  # noqa: E402
+
+one, two = EdgeRects("rect1", seed=7), EdgeRects("rect2", seed=7)
+white = np.full((1, 224, 224, 3), 255, np.uint8)
+for ep in range(40):
+    (edge, width, start, vel, *colour), = one.rects(ep)
+    assert edge in (0, 1, 2, 3) and 18 <= width <= 36 and 3 <= abs(vel) <= 18 and 0 <= start < 224
+    assert colour[1] >= 140 and colour[0] <= colour[1] - 40 and colour[2] <= colour[1] + 10, colour   # green to teal
+    for step in (0, 13):
+        changed = (one(white, ep, step)[0] != 255).any(-1)
+        assert changed.sum() == 49 * int(width), (ep, step, changed.sum())            # also while it wraps around
+        band = [changed[:49], changed[-49:], changed[:, :49], changed[:, -49:]][int(edge)]
+        assert band.sum() == changed.sum(), "a rectangle stays within 49 px of its edge"
+    cols = lambda step: np.nonzero((one(white, ep, step)[0] != 255).any(-1).any(0 if edge < 2 else 1))[0]
+    if len(cols(0)) == width and len(cols(1)) == width and cols(0).max() - cols(0).min() == width - 1 and cols(1).max() - cols(1).min() == width - 1:
+        assert abs((cols(1).min() - cols(0).min()) - vel) <= 1, "one step moves it by its velocity"
+assert np.array_equal(one.rects(3), EdgeRects("rect1", seed=7).rects(3)) and not np.array_equal(one.rects(3), one.rects(4))
+assert not np.array_equal(one.rects(3), EdgeRects("rect1", seed=8).rects(3)) and len(two.rects(0)) == 2
+assert np.array_equal(EdgeRects("rect1s5", seed=7)(white, 3, 5), one(white, 3, 1)), "rect<N>s5: the speed is per 5 frames"
+(edge, width, start, vel, *colour), = one.rects(0)     # the agent stays on top; walls and background are covered
+scene = white[0].copy()
+yy, xx = np.mgrid[:224, :224]
+blob = np.exp(-(((xx - 20) ** 2 + (yy - 20) ** 2) / (2 * 6.0 ** 2)))                  # TwoRoom's agent: red blended into white
+scene[..., 1:] = np.rint(255 * (1 - blob))[..., None].astype(np.uint8)
+scene[100:110] = 0; scene[:, 100:110] = 0                                             # walls
+full = np.zeros((224, 224), bool)
+for step in range(0, 224, 3):                                                         # sweep the rectangle along its whole edge
+    out = one(scene[None], 0, step)[0]
+    inside = (out != scene).any(-1); full |= inside
+    assert np.array_equal(out[20, 20], [255, 0, 0]), "the agent's centre must stay red"
+    wall = inside & (scene == 0).all(-1)
+    assert (out[wall] == np.array(colour, np.uint8)).all(), "walls are covered"
+    assert (out[inside & (scene == 255).all(-1)] == np.array(colour, np.uint8)).all()
+assert full.sum() > 0.9 * 49 * 224
+chw = torch.from_numpy(np.repeat(white, 4, 0)).permute(0, 3, 1, 2).contiguous()
+sample = RectFrames(two, "ep_idx")({"pixels": chw.clone(), "ep_idx": torch.full((4, 1), 9), "step_idx": torch.tensor([[40], [45], [50], [55]])})
+assert torch.is_tensor(sample["pixels"]) and sample["pixels"].shape == chw.shape and sample["pixels"].dtype == torch.uint8
+for j, step in enumerate((40, 45, 50, 55)):   # each frame of a window shows the rectangles at its own step
+    assert np.array_equal(sample["pixels"][j].permute(1, 2, 0).numpy(), two(white, 9, step)[0])
+c3 = train.load_cfg(base + ["distractor=rect2"])
+assert is_rect(c3.distractor) and not is_wood(c3.distractor) and not is_rect("s12") and not is_rect("wood")
+print("moving distractors ok")
 print(f"smoke test passed | torch {torch.__version__} | cuda available: {torch.cuda.is_available()}")

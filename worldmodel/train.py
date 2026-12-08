@@ -24,6 +24,18 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            nothing. Unlike latent_delta the subtracted frame is not the input, so the target holds no copy of
            the input: per-frame noise in it is unpredictable from z_t and earns ~0 under heldout=true. The first
            frame of a window has no predecessor, so the score sees B*(T-2) rows (256 at the default sizes).
+  Epi-act: loss.epi.target=latent_act, with loss.epi.heldout=true. The learnable structure in the CONSEQUENCES OF
+           ACTIONS: the change z_{t+1} - z_t is scored against features of (z_t, a_t) from which their average
+           over the batch's other actions has been removed (epiplexity.action_centred). Such features can only
+           express how this action shifts the outcome away from what any action would have given, so nothing
+           that evolves the same way whatever the agent does can be explained by them: a static background, a
+           distractor moving on its own and per-frame noise all earn ~0, in any mixture of the latent dimensions.
+           It is the forward counterpart of an inverse-dynamics loss (which asks whether the pair identifies the
+           action and is capped by the action's dimension): it counts every latent direction the action moves.
+           It needs held-out scoring: in-sample, the readout overfits and anything that varies is paid for.
+           It assumes the actions in a batch vary independently of the state (true for noisy scripted data to the
+           degree that the noise dominates); the part of the action that is a function of the state leaks credit
+           to distractors that are predictable from the state.
   Held-out: loss.epi.heldout=true (any target) trains on the cross-fitted score (epiplexity.heldout_score): the
            readout is fitted on each half of the batch's windows and only structure both fits agree on counts,
            so unpredictable embeddings earn ~0 instead of most of the score. S0 stays the in-sample score of the
@@ -34,6 +46,9 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            (Cube) replace the background with a wood crop that is fixed within an episode and differs between
            episodes (distractor.EpisodeWood, MotionJEPA's protocol): predictable in time, irrelevant to the task.
            Evaluate such a model with `eval.py ... +distractor=<same>`.
+           distractor=rect2 draws CF-JEPA's moving distractors instead: 2 coloured rectangles per episode sliding
+           along the frame edges at a constant speed (distractor.EdgeRects; rect<N> for N of them). They are
+           predictable in time to the degree one frame reveals their speed, and no action moves them.
   Stale noise: stale_noise=0.5 (any arm; a training augmentation, never applied in evaluation). On each frame, with
            that probability, every 14-px cell showing only what stayed put through the sample's window is filled
            with random grey, redrawn per frame (distractor.StaleNoise). Static content then comes and goes
@@ -55,6 +70,8 @@ Dynamics variant (same settings, one extra key):
 Static background (wood), the two fixes under test, each on its own:
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_skip loss.epi.weight=0.1 distractor=wood max_steps=30000 run_name=tw_skip_wood
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent      loss.epi.weight=0.1 distractor=wood stale_noise=0.5 max_steps=30000 run_name=tw_latent_wood_stale
+Moving distractors (CF-JEPA's sliding rectangles, N = 2) with the action-centred score:
+  python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_act loss.epi.heldout=true loss.epi.weight=0.3 distractor=rect2 max_steps=30000 run_name=tw_act_rect2
 Any config key can be overridden with key=value (e.g. seed=2, num_workers=4).
 """
 import json
@@ -76,7 +93,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity)
-from distractor import EpisodeWood, NoisePatch, StaleNoise, WoodFrames, is_wood  # noqa: E402
+from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood  # noqa: E402
 from module import SIGReg  # noqa: E402                     (LeWM, verbatim)
 from utils import get_column_normalizer, get_img_preprocessor  # noqa: E402  (LeWM, verbatim)
 
@@ -95,7 +112,8 @@ def load_cfg(argv):
     cfg.run_name, cfg.max_steps, cfg.ckpt_every, cfg.log_every = "unnamed", 60000, 10000, 200
     cfg.out_dir = "runs"
     cfg.distractor = 0  # distractor.py. Per-frame noise: 28 = corner patch of 28 px, s12 = 12 scattered cells. Static
-    #                     per-episode background: wood (white backgrounds), woodcube (Cube). 0 = off
+    #                     per-episode background: wood (white backgrounds), woodcube (Cube). Moving rectangles
+    #                     (CF-JEPA): rect2 = two of them, rect<N>, rect<N>s5 = speed per model step. 0 = off
     cfg.stale_noise = 0  # training augmentation (distractor.StaleNoise): probability, per frame, of filling the cells that
     #                      did not change within the window with random grey. 0 = off. Not applied in evaluation
     cfg.stale_cells = 1.0  # ... and the fraction of those cells that is filled on such a frame
@@ -120,7 +138,7 @@ def effective_rank(z):
     return float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
 
 
-TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip")
+TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act")
 
 
 def reg_rows(emb, pixels, action, target):
@@ -128,7 +146,8 @@ def reg_rows(emb, pixels, action, target):
 
     frame:        (z_t, x_t)             every frame with its own embedding (EpiWM), N = B*T
     next:         (z_t, x_{t+1})         N = B*(T-1)
-    latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta scores z_{t+1} - z_t instead
+    latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta and latent_act score z_{t+1} - z_t instead
+                                         (latent_act against action-centred features, see score_fn)
     latent_skip:  (z_t, a_t, z_{t+1} - z_{t-1})   N = B*(T-2): input frames t = 1 .. T-2
     Pairs never cross a window: slice on the time axis BEFORE flattening.
     """
@@ -143,7 +162,7 @@ def reg_rows(emb, pixels, action, target):
         assert emb.shape[1] >= 3, "latent_skip needs windows of at least 3 frames"
         return flat(emb[:, 1:-1]), flat(action[:, 1:-1]), flat(emb[:, 2:] - emb[:, :-2])
     z, z_next = emb[:, :-1], emb[:, 1:]
-    return flat(z), flat(action[:, :-1]), flat(z_next - z if target == "latent_delta" else z_next)
+    return flat(z), flat(action[:, :-1]), flat(z_next - z if target in ("latent_delta", "latent_act") else z_next)
 
 
 def main():
@@ -164,15 +183,19 @@ def main():
         name = name.replace(".lance", ".h5")  # the HF mirror ships HDF5
     dataset = swm.data.load_dataset(name, transform=None, **dcfg)
     transforms = []
-    if is_wood(cfg.distractor):  # static background: first step, on the raw frames, as eval.py does (distractor.EpisodeWood)
+    if is_wood(cfg.distractor) or is_rect(cfg.distractor):  # per-episode distractors: first step, on the raw frames, as eval.py does
         ep_col = next((c for c in ("ep_idx", "episode_idx") if has_column(dataset, c)), None)
         assert ep_col, f"distractor={cfg.distractor} needs the dataset's episode column (ep_idx or episode_idx)"
-        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], ep_col]})
-        transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
+        extra = [ep_col] + (["step_idx"] if is_rect(cfg.distractor) else [])  # rectangles move: they need each frame's step
+        dataset = swm.data.load_dataset(name, transform=None, **{**dcfg, "keys_to_load": [*dcfg["keys_to_load"], *extra]})
+        if is_wood(cfg.distractor):  # static background (distractor.EpisodeWood)
+            transforms += [WoodFrames(EpisodeWood(cfg.distractor, seed=cfg.seed), ep_col)]
+        else:  # CF-JEPA's sliding rectangles (distractor.EdgeRects)
+            transforms += [RectFrames(EdgeRects(cfg.distractor, seed=cfg.seed), ep_col)]
     if cfg.stale_noise:  # training augmentation on the raw frames, after the background they are trained with is in place
         transforms += [StaleNoise(cfg.stale_noise, cfg.stale_cells)]
     transforms += [get_img_preprocessor(source="pixels", target="pixels", img_size=cfg.img_size)]
-    if cfg.distractor and not is_wood(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
+    if cfg.distractor and not is_wood(cfg.distractor) and not is_rect(cfg.distractor):  # last image step, so the encoder and the frame reservoir both see the patch
         transforms += [spt.data.transforms.WrapTorchTransform(NoisePatch(cfg.distractor), source="pixels", target="pixels")]
     transforms += [get_column_normalizer(dataset, c, c) for c in cfg.data.dataset.keys_to_load if not c.startswith("pixels")]
     dataset.transform = spt.data.transforms.Compose(*transforms)
@@ -195,10 +218,14 @@ def main():
                                   depth=cfg.loss.epi.latent_depth).to(dev).eval()
 
     heldout = bool(cfg.loss.epi.heldout)
+    if use_epi and target == "latent_act" and not heldout:
+        print(f"[{cfg.run_name}] WARNING: target=latent_act with the in-sample score pays for anything that varies "
+              "(noise and moving distractors included); it is meant to run with loss.epi.heldout=true", flush=True)
 
     def score_fn(rows, heldout=heldout):
         if latent:
-            return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout)
+            return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout,
+                                              centre_actions=target == "latent_act")
         return (dynamics_epiplexity if target == "next" else epiplexity)(*rows, reservoir, heldout)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay)
     T, warm = cfg.max_steps, max(1, int(0.01 * cfg.max_steps))

@@ -20,6 +20,8 @@
 #   latent        random MLP features of (z_t, a_t) -> z_{t+1}        the latent-dynamics score
 #   latent_delta  random MLP features of (z_t, a_t) -> z_{t+1} - z_t
 #   latent_skip   random MLP features of (z_t, a_t) -> z_{t+1} - z_{t-1}   static content cancels in the target
+#   latent_act    action-centred features of (z_t, a_t) -> z_{t+1} - z_t   only what the action changes is paid;
+#                 run it with HELDOUT=1 (in-sample it pays for anything that varies)
 #   next          random CNN features of x_{t+1}    -> z_t
 #   sigreg        LeWM's own regulariser (model=sigreg, weight 0.09)
 #
@@ -68,6 +70,11 @@
 #   # tagged _stale<p>; the evaluation that follows is unchanged (clean wood frames). STALE_CELLS=<f> noises that
 #   # fraction of the unchanged 14-px cells instead of all of them (tag _stale<p>c<f>).
 #   sbatch --export=ALL,DISTRACTOR=wood,STALE=0.5,ARMS=latent,WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
+#   # moving distractors, in training and in the evaluation that follows: DISTRACTOR=rect2 is CF-JEPA's protocol,
+#   # two coloured rectangles per episode sliding along the frame edges (worldmodel/distractor.py, EdgeRects;
+#   # TwoRoom only; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
+#   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
+#   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
 # (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
@@ -116,7 +123,8 @@ SEED=${SEEDS[$((IDX % ${#SEEDS[@]}))]}
 W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGHT"; fi
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
 DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = corner patch (px), s12 = 12 scattered cells.
-                                   # Static per-episode background: wood (TwoRoom, Push-T), woodcube (Cube). 0 = off
+                                   # Static per-episode background: wood (TwoRoom, Push-T), woodcube (Cube).
+                                   # Moving rectangles (CF-JEPA, TwoRoom): rect2, rect<N>. 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
 D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
@@ -130,9 +138,9 @@ fi
 RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
-    frame|next|latent|latent_delta|latent_skip)
+    frame|next|latent|latent_delta|latent_skip|latent_act)
         ARM_ARGS=(model=epi loss.reg=epi "loss.epi.target=$ARM" "loss.epi.weight=$WEIGHT") ;;
-    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip sigreg)"; exit 1 ;;
+    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
@@ -190,6 +198,10 @@ if [ ! -s "$SRC_H5" ]; then
 fi
 if [[ "$DISTRACTOR" == wood* ]] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/assets/wood}/wood_texture.png" ]; then
     echo "ERROR: DISTRACTOR=$DISTRACTOR needs the wood assets. Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
+    exit 1
+fi
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" != tworoom ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is only set up for tworoom: where the rectangles may go without hiding the task is defined per environment (worldmodel/distractor.py, EdgeRects)."
     exit 1
 fi
 export DATA_ROOT="$STABLEWM_HOME"    # root holding datasets/<file>; the eval script reads it too

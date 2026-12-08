@@ -21,7 +21,8 @@ Run from the repo root (stdlib only, any python >= 3.8):
 
 Run names (scripts/train_epiwm_rorqual.sh): <prefix>_<arm>_s<seed>[_w<lambda>][_ho][_noise<d>][_stale<p>][_<tag>]
   prefix tw -> tworoom, cube -> cube, pusht -> pusht, scene -> scene; lambda defaults to 0.03 for the epi arms
-  (sigreg has none). <d> is the distractor spec: 28, s12 (per-frame noise), wood, woodcube (static background).
+  (sigreg has none). <d> is the distractor spec: 28, s12 (per-frame noise), wood, woodcube (static background),
+  rect2, rect<N> (CF-JEPA's sliding rectangles).
   _stale<p> marks the stale-noise training augmentation (train.py stale_noise=<p>); it is part of the method
   ("latent λ=0.1 +stale0.5"), not of the condition, because the evaluation is the same with and without it.
   Runs with an extra _<tag> (e.g. _smoke) are dropped unless --keep-tagged.
@@ -40,7 +41,7 @@ from pathlib import Path
 
 ENV_OF_PREFIX = {"tw": "tworoom", "cube": "cube", "pusht": "pusht", "scene": "scene"}
 FINAL_STEPS = {"tworoom": 30000, "cube": 60000, "pusht": 60000, "scene": 60000}
-ARMS = ("latent_delta", "latent_skip", "latent", "frame", "next", "sigreg")  # longer names before latent for the regex
+ARMS = ("latent_delta", "latent_skip", "latent_act", "latent", "frame", "next", "sigreg")  # longer names before latent for the regex
 DEFAULT_LAMBDA = "0.03"
 
 RUN_RE = re.compile(
@@ -127,7 +128,7 @@ def main() -> None:
     ap.add_argument("files", nargs="*", help="logs / TSVs (default: outs/*.out outs/*_success.tsv)")
     ap.add_argument("--extra", nargs="*", default=[], help="logs to read in addition to the defaults")
     ap.add_argument("--envs", nargs="*", help="conditions to keep, e.g. tworoom tworoom_noises12 cube (default: all)")
-    ap.add_argument("--arms", nargs="*", help="arms to keep: frame latent latent_delta latent_skip next sigreg (default: all)")
+    ap.add_argument("--arms", nargs="*", help="arms to keep: frame latent latent_delta latent_skip latent_act next sigreg (default: all)")
     ap.add_argument("--lambdas", nargs="*", help="keep only these lambdas for the epi arms, e.g. 0.03 0.1, or "
                     "per arm: frame=0.03 latent=0.1 (sigreg always kept)")
     ap.add_argument("--heldout", choices=["any", "yes", "no"], default="any", help="held-out (_ho) latent runs")
@@ -206,7 +207,7 @@ def main() -> None:
     if not cells:
         sys.exit("no runs match the filters")
 
-    arm_order = {arm: i for i, arm in enumerate(("frame", "latent", "latent_skip", "latent_delta", "next", "sigreg", "random"))}
+    arm_order = {arm: i for i, arm in enumerate(("frame", "latent", "latent_act", "latent_skip", "latent_delta", "next", "sigreg", "random"))}
     def method_key(m: str):
         arm = m.split(" ")[0]
         lam = re.search(r"λ=([0-9.eE+-]+)", m)

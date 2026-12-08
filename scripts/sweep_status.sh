@@ -11,7 +11,8 @@
 # The success columns are the 50- and 200-start sets. Published frame-score numbers for reference: TwoRoom
 # 100 / 100, Cube 70.7 / 73.2, Push-T 92 / 89.3 (SIGReg retrain: 89 / 85.5, 73 / 64.0 and 89 / 87.3).
 # Runs tagged _noise<spec> were trained and evaluated with that distractor (28, s12: per-frame noise; wood,
-# woodcube: static background); _stale<p> is the stale-noise training augmentation (evaluation unchanged).
+# woodcube: static background; rect2: CF-JEPA's sliding rectangles); _stale<p> is the stale-noise training
+# augmentation (evaluation unchanged).
 # hard200 is the 200-start set restricted to starts whose goal is not already met
 # (Cube and Scene; scripts/eval_epiwm_rorqual.sh): a random policy scores near 0 there and near 50 on the others.
 # Collapse check (TwoRoom): the frame control (100% success) was at erank 8 at step 2000, 10 at step 5000 and 34 at the

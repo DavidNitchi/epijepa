@@ -125,12 +125,39 @@ class LatentReservoir(nn.Module):
         return self.out(h)
 
 
-def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False):
+def action_centred(reservoir, z, a):
+    """Features of (z_t, a_t) with their average over the batch's other actions removed:
+
+        h_c(z_i, a_i) = h(z_i, a_i) - mean_j h(z_i, a_j)
+
+    For a fixed state, h splits into what the observer would compute whatever the action (the mean over actions)
+    and how THIS action moves it away from that. Only the second part is kept, so a readout from h_c can explain
+    nothing about a target that evolves the same way under every action: content that stays put, changes on its
+    own (a moving distractor) or is noise has zero covariance with h_c whenever actions vary independently of the
+    state. What is left to score is the learnable structure in the consequences of actions.
+
+    The mean runs over the actions of the rows in the same half of the batch (all n/2 of them, the row's own
+    included), so the two halves that `heldout_score` fits separately share nothing. Rows must be ordered
+    window-major, as for `heldout_score`. Costs (n/2)^2 reservoir rows per half: 2 x 36,864 at n = 384.
+    """
+    with torch.autocast(z.device.type, enabled=False):  # a difference of nearly equal features: keep it in fp32
+        z, a = z.float(), a.float()
+        n, out = z.shape[0] // 2, []
+        for zz, aa in ((z[:n], a[:n]), (z[n:], a[n:])):
+            k = zz.shape[0]
+            mean = reservoir(zz.repeat_interleave(k, 0), aa.repeat(k, 1)).view(k, k, -1).mean(1)
+            out.append(reservoir(zz, aa) - mean)
+        return torch.cat(out)
+
+
+def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False, centre_actions=False):
     """Score of z_{t+1} against a ridge readout from frozen random features of (z_t, a_t).
 
     Unlike `epiplexity`, the features depend on the encoder (through z_t), so the ridge map is differentiable:
     the encoder is rewarded both for a predictable z_{t+1} and for a z_t whose random features predict it.
     detach_inputs=True stops the second path (gradient through the target only).
+    centre_actions=True scores against the action-centred features (`action_centred`).
     """
-    h = reservoir((z.detach() if detach_inputs else z).float(), a.float())
+    z = z.detach() if detach_inputs else z
+    h = action_centred(reservoir, z, a) if centre_actions else reservoir(z.float(), a.float())
     return heldout_score(z_next, h) if heldout else score(z_next, ridge_map(h))

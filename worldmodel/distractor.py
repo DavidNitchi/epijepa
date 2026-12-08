@@ -1,6 +1,7 @@
 """Distractors. NoisePatch: part of every frame replaced by unpredictable content (a "noisy TV"), described below.
 EpisodeWood (second half of this file): the background replaced by content that is fixed within an episode.
-StaleNoise (end of this file) is not a distractor but a training augmentation against the second kind.
+StaleNoise is not a distractor but a training augmentation against the second kind.
+EdgeRects (end of this file): coloured rectangles sliding along the frame edges, CF-JEPA's moving distractors.
 
 The content is redrawn independently for every frame. It is visible in the image (so anything that rewards
 keeping what is readable from the pixels is rewarded for encoding it) but carries no information about the past
@@ -44,7 +45,7 @@ class NoisePatch:
 
     def __init__(self, spec=28, grid=4):
         spec = str(spec)
-        assert not is_wood(spec), f"distractor spec {spec!r} is a static background: use EpisodeWood, not NoisePatch"
+        assert not is_wood(spec) and not is_rect(spec), f"distractor spec {spec!r} is not per-frame noise: use EpisodeWood / EdgeRects"
         self.scatter = spec.startswith("s")
         self.n = int(spec[1:] if self.scatter else spec)  # scatter: cells per frame; corner: side in px
         self.grid, self.spec = int(grid), spec
@@ -106,6 +107,10 @@ class NoisePatch:
 
 def is_wood(spec):
     return str(spec).startswith("wood")
+
+
+def is_rect(spec):
+    return str(spec).startswith("rect")
 
 
 class EpisodeWood:
@@ -272,3 +277,106 @@ class StaleNoise:
 
     def __repr__(self):
         return f"StaleNoise(p={self.p}, cells={self.cells}, tol={self.tol})"
+
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Moving distractors: CF-JEPA's sliding rectangles (Byrd, Wright & Ha 2026, arXiv:2610.00727, Sec. IV-A).
+#
+# Their text: rectangles "with a single randomly chosen color which are placed outward from a randomly chosen edge
+# of the image frame. Each distractor is 49 pixels long perpendicular to the edge of the 224 x 224 image and the
+# width is a random value chosen in the range [18, 36] pixels. By default, two rectangles are used [...]. Each
+# rectangle moves along the image edge with a constant random velocity in the range [3, 18] pixels/step. The
+# affected area of the frame is chosen such that the task is not occluded". Models are trained on frames with the
+# distractors and evaluated with the same number of them. No code is public; what the text leaves open was
+# settled as follows, from their Fig. 3 where it shows it:
+#
+#   * One set of rectangles per EPISODE (edge, width, colour, start, velocity), a deterministic function of
+#     (seed, episode id), and the position a function of the frame's step index within the episode. Training
+#     windows, the first observation of an evaluation, the frames the simulator renders afterwards and the goal
+#     image are then all consistent: each shows the rectangles where they are at ITS OWN step. The goal image is
+#     25 steps ahead of the start, so its rectangles are elsewhere; a model that encodes them sees a goal it
+#     cannot reach.
+#   * "step" is one environment step, i.e. one dataset frame (spec rect2). The model sees every 5th frame, so a
+#     rectangle moves 15-90 px between the frames of a training window. Spec rect2s5 reads it as one model step
+#     instead (3-18 px between the frames the model sees): slower, more persistent distractors.
+#   * A rectangle that runs off the end of its edge re-enters at the other end, split across the two ends while
+#     it crosses (visible in their Fig. 3, Cube panel). Direction is random.
+#   * Colours are drawn from the green-to-teal family that all eight rectangles of their Fig. 3 belong to
+#     (G 140-230, R from 30 to at most G - 40, B from 15 to at most G + 10), not from all RGB.
+#   * "Not occluded" on TwoRoom, where the agent can be anywhere, including the 49-px band along the edges (its
+#     centre is there in a quarter of the dataset's frames): the rectangle is drawn UNDER the agent. TwoRoom's
+#     agent is pure red blended into white, so its opacity can be read off the frame as (R - max(G, B)) / 255 and
+#     the agent re-composited over the rectangle. Walls are covered, as in their figure. Other environments need
+#     their own rule (which edges are free); this class implements TwoRoom's.
+
+
+class EdgeRects:
+    """Callable on raw uint8 frames, numpy or torch, channels last `[n, H, W, 3]` or first `[n, 3, H, W]`.
+
+    `episode` and `step` are one value for all frames or one per frame. spec: rect<N> or rect<N>s<stride>, N
+    rectangles moving v px per `stride` dataset frames (stride 1 = per environment step).
+    """
+
+    DEPTH, WIDTH, SPEED = 49, (18, 36), (3.0, 18.0)   # px into the frame; px along the edge; px per step
+
+    def __init__(self, spec="rect2", seed=0):
+        body = str(spec)[len("rect"):]
+        assert is_rect(spec) and body and body.replace("s", "", 1).isdigit(), f"distractor spec {spec!r}: expected rect<N> or rect<N>s<stride>"
+        n, _, stride = body.partition("s")
+        self.n, self.stride, self.seed, self.spec = int(n), int(stride or 1), int(seed), str(spec)
+        assert self.n >= 1 and self.stride >= 1, spec
+
+    def rects(self, episode, size=224):
+        """The episode's rectangles: rows of (edge 0-3 = top, bottom, left, right; width; start; velocity; r, g, b)."""
+        g = np.random.default_rng([self.seed, int(episode), 91])
+        green = g.integers(140, 231, self.n)
+        red = g.integers(30, np.minimum(150, green - 40) + 1)
+        blue = g.integers(15, np.minimum(200, green + 10) + 1)
+        return np.stack([g.integers(0, 4, self.n), g.integers(self.WIDTH[0], self.WIDTH[1] + 1, self.n),
+                         g.uniform(0, size, self.n), g.uniform(*self.SPEED, self.n) * g.choice([-1.0, 1.0], self.n),
+                         red, green, blue], 1)
+
+    def draw(self, frame, episode, step):
+        """One channels-last uint8 frame -> a new frame with the episode's rectangles where they are at `step`."""
+        h, w = frame.shape[:2]
+        assert h == w, "EdgeRects assumes square frames"
+        alpha = (frame[..., :1].astype(np.float32) - frame[..., 1:].max(-1, keepdims=True)).clip(0, 255) / 255.0  # agent opacity
+        out = frame.copy()
+        along = np.arange(w)
+        for edge, width, start, vel, *colour in self.rects(episode, w):
+            pos = (start + vel * step / self.stride) % w
+            cover = ((along - int(round(pos))) % w) < int(width)          # wraps around the end of the edge
+            band = slice(0, self.DEPTH) if edge in (0, 2) else slice(h - self.DEPTH, h)
+            region = (band, cover) if edge < 2 else (cover, band)         # top/bottom: rows = band; left/right: cols = band
+            a = alpha[region]
+            out[region] = np.rint(a * np.array([255.0, 0.0, 0.0]) + (1 - a) * np.array(colour, np.float32)).astype(np.uint8)
+        return out
+
+    def __call__(self, frames, episode, step):
+        is_tensor = hasattr(frames, "numpy")
+        x = frames.numpy() if is_tensor else np.asarray(frames)
+        assert x.dtype == np.uint8 and x.ndim == 4, f"EdgeRects expects raw uint8 frames [n, ...], got {x.dtype} {x.shape}"
+        first = x.shape[-1] != 3
+        if first:
+            x = np.moveaxis(x, 1, -1)
+        ep = np.broadcast_to(np.asarray(episode).reshape(-1), len(x))
+        st = np.broadcast_to(np.asarray(step).reshape(-1), len(x))
+        out = np.stack([self.draw(f, e, s) for f, e, s in zip(x, ep, st)])
+        if first:
+            out = np.moveaxis(out, -1, 1)
+        out = np.ascontiguousarray(out)
+        return torch.from_numpy(out) if is_tensor else out
+
+
+class RectFrames:
+    """Dataset-sample transform for train.py: first in the chain, on the raw uint8 frames of one window, which the
+    sample must carry together with its episode column and `step_idx` (one value per frame)."""
+
+    def __init__(self, rects, column):
+        self.rects, self.column = rects, column
+
+    def __call__(self, sample):
+        steps = np.asarray(sample["step_idx"]).reshape(-1)
+        sample["pixels"] = self.rects(sample["pixels"], int(np.asarray(sample[self.column]).reshape(-1)[0]), steps)
+        return sample
