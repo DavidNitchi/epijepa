@@ -50,8 +50,18 @@ loss:
                        #   latent_act   action-centred features of (z_t,a_t) -> z_{t+1}-z_t  (only what the action changes; use heldout=true)
     detach_inputs: false   # latent targets only: true = no gradient through the (z_t, a_t) features
     latent_depth: 1    # latent targets only: hidden layers in the random MLP reservoir (1 = in -> 512 -> out)
+    boot: 0.0          # latent_act only: weight of an added plain latent score, S_latent / S0_latent, which keeps the
+                       # task state in the latent until the action-centred score has something to hold on to
+    boot_steps: 0      # ... decayed linearly to zero over this many steps (0 = constant weight)
     heldout: false     # true = cross-fitted score: fit the readout on each half of the batch's windows and count
                        # only what both fits agree on, so unpredictable embeddings earn ~0 (any target)
+  idm:                 # inverse-dynamics warm-up (epi arms): for the first frac * max_steps steps the anti-collapse
+                       # term is weight * MSE(head(z_t, z_{t+1}), a_t) instead of the epi score; then the epi score
+                       # takes over and the head keeps training on detached latents as a probe (logged as idm)
+    frac: 0.0          # fraction of max_steps in the IDM phase (0 = off, every run as before)
+    weight: 1.0        # loss = pred + weight * idm during that phase
+    hidden: 512        # hidden width of the head's MLP
+    lr: 0.001          # the head's own AdamW, constant (the model's optimiser and schedule are untouched)
   sigreg:
     weight: 0.09
     kwargs:

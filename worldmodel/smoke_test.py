@@ -38,7 +38,26 @@ assert torch.equal(train.reg_rows(emb, pix, act, "latent_delta")[2], torch.ones(
 z, a, dz = train.reg_rows(emb, pix, act, "latent_skip")  # input frames 1 .. T-2, target = frame after minus frame before
 assert z.shape == (B * (T - 2), D) and torch.equal(a[:, 0], z[:, 0]) and (z[:, 0] % 10).tolist() == [1.0, 2.0] * B
 assert torch.equal(dz, torch.full((B * (T - 2), D), 2.0))
+zi, zni, ai = train.idm_rows(emb, act)  # inverse dynamics: (z_t, z_{t+1}, a_t), same pairs as the latent targets
+assert zi.shape == (B * (T - 1), D) and torch.equal(ai[:, 0], zi[:, 0]) and torch.equal(zni[:, 0], zi[:, 0] + 1)
 print("pairing ok")
+
+# inverse-dynamics warm-up (loss.idm): config, head shape, gradient to the latents only when attached
+from module import InverseDynamicsHead  # noqa: E402
+
+assert train.load_cfg(base).loss.idm.frac == 0, "the IDM warm-up must be off by default"
+ci = train.load_cfg(base + ["loss.epi.target=latent_act", "loss.idm.frac=0.1", "loss.idm.weight=2"])
+assert (ci.loss.idm.frac, ci.loss.idm.weight) == (0.1, 2)
+e = torch.randn(4, 4, 192, requires_grad=True)
+head = InverseDynamicsHead(192, 10, ci.loss.idm.hidden)
+zi, zni, ai = train.idm_rows(e, torch.randn(4, 4, 10))
+assert head(zi, zni).shape == (12, 10)
+(head(zi, zni) - ai).pow(2).mean().backward()
+assert e.grad is not None and e.grad.abs().sum() > 0 and head.net.net[0].weight.grad is not None
+e.grad = None
+(head(zi.detach(), zni.detach()) - ai).pow(2).mean().backward()
+assert e.grad is None, "the phase-2 probe must not reach the encoder"
+print("idm ok")
 
 # the real model on a tiny random batch
 A = cfg.data.dataset.frameskip * 2

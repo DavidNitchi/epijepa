@@ -19,7 +19,7 @@ Run from the repo root (stdlib only, any python >= 3.8):
   python3 scripts/results_table.py --envs tworoom cube --n 200 --format latex -o outs/table.tex
   python3 scripts/results_table.py outs/*.out path/to/epiwm-tworoom-28279126_*.out   # explicit logs
 
-Run names (scripts/train_epiwm_rorqual.sh): <prefix>_<arm>_s<seed>[_w<lambda>][_ho][_noise<d>][_stale<p>][_<tag>]
+Run names (scripts/train_epiwm_rorqual.sh): <prefix>_<arm>_s<seed>[_w<lambda>][_ho][_noise<d>][_stale<p>][_idm<f>[w<w>]][_<tag>]
   prefix tw -> tworoom, cube -> cube, pusht -> pusht, scene -> scene, reacher -> reacher; lambda defaults to 0.03 for the epi arms
   (sigreg has none). <d> is the distractor spec: 28, s12 (per-frame noise), wood, woodcube (static background),
   rect2, rect<N> (CF-JEPA's sliding rectangles).
@@ -47,6 +47,7 @@ DEFAULT_LAMBDA = "0.03"
 RUN_RE = re.compile(
     r"^(?P<prefix>tw|cube|pusht|scene|reacher)_(?P<arm>" + "|".join(ARMS) + r")_s(?P<seed>\d+)"
     r"(?:_w(?P<lam>[0-9.eE+-]+?))?(?P<ho>_ho)?(?:_noise(?P<noise>[A-Za-z0-9]+))?(?:_stale(?P<stale>[0-9.]+(?:c[0-9.]+)?))?"
+    r"(?:_idm(?P<idm>[0-9.]+(?:w[0-9.eE+-]+)?))?"
     r"(?:_(?P<tag>.+))?$"
 )
 RESULT_RE = re.compile(
@@ -114,6 +115,8 @@ def describe(run: str, eval_dist: str | None, starts: str | None = None) -> dict
     method = arm if lam is None else f"{arm} λ={lam}" + (" held-out" if ho else "")
     if m["stale"]:
         method += f" +stale{m['stale']}"
+    if m["idm"]:  # inverse-dynamics warm-up (train.py loss.idm): part of the method, like stale noise
+        method += f" +idm{m['idm']}"
     return dict(env=env, cond=cond, arm=arm, lam=lam, ho=ho, seed=int(m["seed"]), tag=m["tag"], method=method)
 
 

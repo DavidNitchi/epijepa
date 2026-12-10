@@ -75,6 +75,10 @@
 #   # TwoRoom and Reacher; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
 #   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
+#   # inverse-dynamics warm-up (any epi arm, any env; meant for latent_act): IDM_FRAC=<f> trains the first f of the
+#   # steps with pred + IDM_W * MSE(head(z_t, z_{t+1}), a_t) instead of the score, then switches to the score
+#   # (train.py loss.idm.frac / loss.idm.weight). Runs are tagged _idm<f> (_idm<f>w<IDM_W> if IDM_W != 1).
+#   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,IDM_FRAC=0.1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
 # (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
@@ -136,7 +140,13 @@ S_TAG=""
 if [ "$STALE" != 0 ]; then
     S_TAG="_stale$STALE"; if [ "$STALE_CELLS" != 1 ]; then S_TAG="${S_TAG}c$STALE_CELLS"; fi
 fi
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
+IDM_FRAC="${IDM_FRAC:-0}"          # epi arms: fraction of the steps trained with the inverse-dynamics warm-up (loss.idm.frac). 0 = off
+IDM_W="${IDM_W:-1}"                # ... and its weight in that phase (loss.idm.weight)
+I_TAG=""
+if [ "$IDM_FRAC" != 0 ] && [ "$ARM" != sigreg ]; then
+    I_TAG="_idm$IDM_FRAC"; if [ "$IDM_W" != 1 ]; then I_TAG="${I_TAG}w$IDM_W"; fi
+fi
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
     frame|next|latent|latent_delta|latent_skip|latent_act)
@@ -147,8 +157,9 @@ if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
 if [ -n "$S_TAG" ]; then ARM_ARGS+=("stale_noise=$STALE" "stale_cells=$STALE_CELLS"); fi
 if [ -n "$D_TAG" ]; then ARM_ARGS+=("loss.epi.latent_depth=$LATENT_DEPTH"); fi
+if [ -n "$I_TAG" ]; then ARM_ARGS+=("loss.idm.frac=$IDM_FRAC" "loss.idm.weight=$IDM_W"); fi
 
-echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS run=$RUN_NAME"
+echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS idm_frac=$IDM_FRAC run=$RUN_NAME"
 
 # Don't use `-u`: virtualenv/activate scripts reference unbound vars.
 set -eo pipefail

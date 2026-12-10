@@ -10,6 +10,7 @@ results/rorqual_results/
 *.png
 *.pdf
 results
+results_deprecated
 *.pptx
 timing_outs
 *.gif

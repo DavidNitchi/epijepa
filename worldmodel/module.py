@@ -304,3 +304,15 @@ class ProjectorBN(nn.Module):
 
     def forward(self, x):
         return self.out_norm(self.mlp(x))
+
+
+class InverseDynamicsHead(nn.Module):
+    """a_t from (z_t, z_{t+1}): the inverse-dynamics warm-up of train.py (loss.idm). Not part of the world model:
+    trained with its own optimiser and never saved in the checkpoint."""
+
+    def __init__(self, z_dim, a_dim, hidden=512):
+        super().__init__()
+        self.net = MLP(2 * z_dim, hidden, a_dim)  # LayerNorm + GELU
+
+    def forward(self, z, z_next):
+        return self.net(torch.cat([z, z_next], -1))
