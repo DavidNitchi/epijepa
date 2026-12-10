@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 import h5py
+import hdf5plugin  # noqa: F401  (registers the compression filters of the dataset's pixels)
 import numpy as np
 import torch
 
