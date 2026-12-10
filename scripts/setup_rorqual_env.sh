@@ -43,15 +43,19 @@ uv pip install --python "$VENV_PATH/bin/python" \
     lightning einops "imageio[ffmpeg]" zstandard \
     ogbench dm_control pygame pymunk shapely
 
-# Smoke test on the login node's CPU: real model from the training config, every loss.epi.target.
-# STABLEWM_HOME only has to exist for the import; nothing is written there by the test.
+# The smoke test (worldmodel/smoke_test.py) takes 20+ min on a login node: run it as a CPU job instead,
+#   mkdir -p outs && sbatch scripts/smoke_test_rorqual.sh
+# or set SMOKE_TEST=1 to run it here anyway. STABLEWM_HOME only has to exist for the import.
 export STABLEWM_HOME="${STABLEWM_HOME:-${SCRATCH:-$REPO_DIR}/stablewm}"
 mkdir -p "$STABLEWM_HOME"
-"$VENV_PATH/bin/python" "$REPO_DIR/worldmodel/smoke_test.py"
+if [ "${SMOKE_TEST:-0}" = 1 ]; then
+    "$VENV_PATH/bin/python" "$REPO_DIR/worldmodel/smoke_test.py"
+fi
 # The Cube simulator's imports (rendering needs a GPU node; the job scripts check that themselves).
 MUJOCO_GL=disable "$VENV_PATH/bin/python" -c "import stable_worldmodel, stable_worldmodel.envs.ogbench.cube_env; print('cube environment imports OK')"
 
 echo
 echo "venv ready at $VENV_PATH"
+echo "Smoke test: mkdir -p outs && sbatch scripts/smoke_test_rorqual.sh"
 echo "Next: bash scripts/download_lewm_data_rorqual.sh tworoom|cube|pusht   (login node), then"
 echo "      mkdir -p outs && sbatch scripts/train_epiwm_rorqual.sh"

@@ -190,7 +190,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="", help="also write the numbers to this json file")
     args = ap.parse_args()
-    torch.set_num_threads(max(1, os.cpu_count() or 1))
+    # the CPUs this process may use (a Slurm allocation, not the whole node's os.cpu_count())
+    torch.set_num_threads(max(1, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     t0 = time.time()
     print(f"{args.h5}: collecting {args.pairs} pairs on {dev}", flush=True)
