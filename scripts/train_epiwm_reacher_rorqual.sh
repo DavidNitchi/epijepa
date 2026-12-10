@@ -45,12 +45,15 @@
 #   #    (ENV_NAME=reacher bash scripts/launch_background_fixes.sh submits exactly these two lines)
 #   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.3 1 3" scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.3 1 3",DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
-#   # 2b. the same, with the inverse-dynamics warm-up: the first 10% of the steps train with pred + inverse dynamics
-#   #     (a_t from z_t, z_{t+1}) as the anti-collapse term, then the action-centred score takes over (IDM_FRAC,
-#   #     IDM_W; runs tagged _idm0.1). Smoke-test the switch first (it happens at step 20 of 200):
-#   sbatch --time=1:00:00 --export=ALL,STEPS=200,RUN_TAG=smoke,EVAL_SETS=50,HELDOUT=1,IDM_FRAC=0.1,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
-#   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.3 1 3",IDM_FRAC=0.1,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
-#   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.3 1 3",IDM_FRAC=0.1 scripts/train_epiwm_reacher_rorqual.sh
+#   # 2b. rect2 collapses latent_act onto the rectangles (erank ~2). The IDM warm-up (IDM_FRAC=0.1, runs _idm0.1)
+#   #     did not help: its head never left the action mean (idm = 1.00), so no gradient reached the encoder. Next:
+#   #     a SIGReg warm-up (does the score hold an arm that is already in the latent?) and a small SIGReg floor
+#   #     (train.py "Warm-up and floor"). Every run here logs probe_r2, the R^2 of a detached linear probe of the
+#   #     latent onto the fingertip position (PROBE=finger_pos by default; PROBE= turns it off): is the arm in it?
+#   sbatch --array=0-1 --export=ALL,HELDOUT=1,WEIGHTS="1 3",WARM_REG=sigreg,WARM_FRAC=0.1,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
+#   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.003,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
+#   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.01,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
+#   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.003 scripts/train_epiwm_reacher_rorqual.sh     # clean control
 #   # 3. the SIGReg baseline (LeWM), the like-for-like check on the 0.86 and 0.07 above
 #   sbatch --export=ALL,ARMS=sigreg scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,ARMS=sigreg,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
@@ -67,5 +70,6 @@
 export ENV_NAME=reacher
 export ARMS="${ARMS:-latent_act}"
 export WEIGHTS="${WEIGHTS:-${WEIGHT:-1}}"
+export PROBE="${PROBE-finger_pos}"   # is the arm in the latent? (probe_r2 in the log); PROBE= (empty) turns it off
 REPO_DIR="${REPO_DIR:-$HOME/epijepa}"
 source "$REPO_DIR/scripts/train_epiwm_rorqual.sh"

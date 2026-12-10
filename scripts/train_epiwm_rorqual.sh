@@ -75,10 +75,15 @@
 #   # TwoRoom and Reacher; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
 #   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
-#   # inverse-dynamics warm-up (any epi arm, any env; meant for latent_act): IDM_FRAC=<f> trains the first f of the
-#   # steps with pred + IDM_W * MSE(head(z_t, z_{t+1}), a_t) instead of the score, then switches to the score
-#   # (train.py loss.idm.frac / loss.idm.weight). Runs are tagged _idm<f> (_idm<f>w<IDM_W> if IDM_W != 1).
-#   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,IDM_FRAC=0.1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
+#   # warm-up and floor (any epi arm, any env; meant for latent_act; train.py "Warm-up and floor"):
+#   #   WARM_REG=idm|sigreg WARM_FRAC=<f> [WARM_W=<w>]  the first f of the steps use pred + w * idm or pred + w * SIGReg
+#   #                instead of the score, then the score (loss.warmup.*; w defaults: idm 1, sigreg 0.09). Tagged
+#   #                _idm<f> / _sigwarm<f>, plus w<w> if w is not the default. IDM_FRAC=<f> = WARM_REG=idm WARM_FRAC=<f>
+#   #   SIGFLOOR=<w>  + w * SIGReg at every epi step (loss.epi.sigreg_floor). Tagged _sigfloor<w>
+#   #   PROBE=<col>   linear probe of the detached latent onto a dataset column, logged as probe_r2 (and an idm probe).
+#   #                Diagnostic only, no tag. The Reacher wrapper sets PROBE=finger_pos
+#   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,WARM_REG=sigreg,WARM_FRAC=0.1,ARMS=latent_act,WEIGHTS="0.3 1" scripts/train_epiwm_rorqual.sh
+#   sbatch --export=ALL,DISTRACTOR=rect2,HELDOUT=1,SIGFLOOR=0.003,ARMS=latent_act,WEIGHTS=1 scripts/train_epiwm_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
 # (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
@@ -140,13 +145,22 @@ S_TAG=""
 if [ "$STALE" != 0 ]; then
     S_TAG="_stale$STALE"; if [ "$STALE_CELLS" != 1 ]; then S_TAG="${S_TAG}c$STALE_CELLS"; fi
 fi
-IDM_FRAC="${IDM_FRAC:-0}"          # epi arms: fraction of the steps trained with the inverse-dynamics warm-up (loss.idm.frac). 0 = off
-IDM_W="${IDM_W:-1}"                # ... and its weight in that phase (loss.idm.weight)
+WARM_REG="${WARM_REG:-idm}"        # epi arms: the warm-up's anti-collapse term, idm or sigreg (loss.warmup.reg)
+WARM_FRAC="${WARM_FRAC:-${IDM_FRAC:-0}}"  # ... fraction of the steps it runs for (loss.warmup.frac). 0 = off
+WARM_W="${WARM_W:-${IDM_W:-0}}"    # ... its weight (loss.warmup.weight); 0 = the default (idm 1, sigreg 0.09)
 I_TAG=""
-if [ "$IDM_FRAC" != 0 ] && [ "$ARM" != sigreg ]; then
-    I_TAG="_idm$IDM_FRAC"; if [ "$IDM_W" != 1 ]; then I_TAG="${I_TAG}w$IDM_W"; fi
+if [ "$WARM_FRAC" != 0 ] && [ "$ARM" != sigreg ]; then
+    case "$WARM_REG" in
+        idm)    I_TAG="_idm$WARM_FRAC";    DEF_W=1 ;;
+        sigreg) I_TAG="_sigwarm$WARM_FRAC"; DEF_W=0.09 ;;
+        *) echo "ERROR: unknown WARM_REG '$WARM_REG' (idm sigreg)"; exit 1 ;;
+    esac
+    if [ "$WARM_W" != 0 ] && [ "$WARM_W" != "$DEF_W" ]; then I_TAG="${I_TAG}w$WARM_W"; fi
 fi
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
+SIGFLOOR="${SIGFLOOR:-0}"          # epi arms: constant SIGReg weight in the epi loss (loss.epi.sigreg_floor). 0 = off
+F_TAG=""; if [ "$SIGFLOOR" != 0 ] && [ "$ARM" != sigreg ]; then F_TAG="_sigfloor$SIGFLOOR"; fi
+PROBE="${PROBE:-}"                 # any arm: dataset column for the detached linear probe (train.py probe=). Diagnostic, no tag
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${F_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
     frame|next|latent|latent_delta|latent_skip|latent_act)
@@ -157,9 +171,11 @@ if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
 if [ -n "$S_TAG" ]; then ARM_ARGS+=("stale_noise=$STALE" "stale_cells=$STALE_CELLS"); fi
 if [ -n "$D_TAG" ]; then ARM_ARGS+=("loss.epi.latent_depth=$LATENT_DEPTH"); fi
-if [ -n "$I_TAG" ]; then ARM_ARGS+=("loss.idm.frac=$IDM_FRAC" "loss.idm.weight=$IDM_W"); fi
+if [ -n "$I_TAG" ]; then ARM_ARGS+=("loss.warmup.reg=$WARM_REG" "loss.warmup.frac=$WARM_FRAC" "loss.warmup.weight=$WARM_W"); fi
+if [ -n "$F_TAG" ]; then ARM_ARGS+=("loss.epi.sigreg_floor=$SIGFLOOR"); fi
+if [ -n "$PROBE" ]; then ARM_ARGS+=("probe=$PROBE"); fi
 
-echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS idm_frac=$IDM_FRAC run=$RUN_NAME"
+echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS warmup=$WARM_REG:$WARM_FRAC sigfloor=$SIGFLOOR probe=${PROBE:-none} run=$RUN_NAME"
 
 # Don't use `-u`: virtualenv/activate scripts reference unbound vars.
 set -eo pipefail

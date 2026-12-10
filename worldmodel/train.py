@@ -46,19 +46,37 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            loss.epi.boot_steps=<n> decays w linearly to zero over the first n steps (0 = constant). Logged as boot
            (the ratio) and boot_w. EXPERIMENTAL: in a small stand-in (ViT encoder, Reacher frames with rect2)
            w = 0.1 constant and w = 0.3 decayed did not prevent the collapse; it also pays for the distractors.
-  IDM warm-up: loss.idm.frac=<f> (any epi arm; meant for latent_act). For the first round(f * max_steps) steps the
-           anti-collapse term is inverse dynamics instead of the epi score:
-             loss = pred + loss.idm.weight * MSE(head(z_t, z_{t+1}), a_t)
-           with a_t the normalised action block the predictor sees and the pairs of reg_rows (never across a
-           window); the head is an MLP (module.InverseDynamicsHead) with its own AdamW (loss.idm.lr), not part of
-           the saved model. Inverse dynamics can only be solved by putting what the action moves into the latent,
-           which is the structure latent_act needs to exist before it can hold and sharpen it (see Bootstrap).
-           At step round(f * max_steps) the loss switches, hard, to the epi arm's (pred - lambda * S / S0); the
-           head keeps training on DETACHED latents, so `idm` stays logged as a probe of how much action
-           information the latent still carries (it rises if the latent collapses). epi_ratio is logged in both
-           phases; `phase` says which loss the step used. f = 1 is an IDM-only run (the score is never used).
+  Warm-up and floor (epi arms; meant for latent_act, whose score can hold the task state but not create it):
+           loss.warmup.reg=<idm|sigreg> loss.warmup.frac=<f>: for the first round(f * max_steps) steps the
+           anti-collapse term is not the epi score but
+             idm     pred + w * MSE(head(z_t, z_{t+1}), a_t)   (w default 1; module.InverseDynamicsHead, a_t the
+                     normalised action block the predictor sees, the pairs of reg_rows, never across a window)
+             sigreg  pred + w * SIGReg(z)                      (w default 0.09, LeWM's)
+           (w = loss.warmup.weight), then the loss switches, hard, to the epi arm's (pred - lambda * S / S0). S0 is
+           still measured on the untrained model. loss.epi.sigreg_floor=<w_s> instead adds w_s * SIGReg(z) to the
+           epi loss at every epi step. Why: with distractors that are predictable on their own (Reacher, rect2) the
+           BatchNorm'd latent has a fixed variance budget, and per unit of variance the prediction loss charges the
+           arm (eps_A, action-dependent) more than the rectangles (eps_R ~ 0). The held-out latent_act score pays
+           0.5 * log2(1 + eta * alpha * rho_A) for an arm share alpha, rho_A the action-explained part of its
+           change, so the arm grows from a small share iff
+             (lambda / S0) * eta * rho_A / (2 ln 2)  [= 0.066 lambda rho_A at eta 30, S0 327]  >  eps_A - eps_R
+           Both sides are quadratic in the arm's amplitude, so its gradient vanishes at zero: a warm-up only
+           provides the seed, and the seed survives the switch only if the inequality holds. The floor adds a term
+           whose slope does not vanish at the collapsed state (SIGReg penalises a low-rank latent), but it also
+           keeps the rectangles, so it must stay small (LeWM's 0.09 makes the latent isotropic). Measured: the idm
+           warm-up never left the action mean (idm = 1.00 throughout, so no gradient reached the encoder): a
+           frameskip-5 block is 10 i.i.d. actions of which ~2 combinations move the arm between two frames, and the
+           velocity, which one frame does not show, dominates the displacement.
+           Probes, never part of the loss of the model: an idm head (on whenever a warm-up or `probe` is on) trains
+           on DETACHED latents outside an idm warm-up, so `idm` < 1 says the latent pair identifies the action;
+           probe=<column> (e.g. finger_pos on Reacher) adds a linear head from detached z_t to that dataset column,
+           logged as probe_r2 (R^2 on each batch before the head's update on it, i.e. held out) and val_probe_r2.
+           Both heads have their own AdamW (loss.idm.lr), are created outside the model's RNG stream and are not saved.
+           `phase` (1 = warm-up, 2 = epi) is logged whenever a warm-up is set.
              python train.py data=dmc model=epi loss.reg=epi loss.epi.target=latent_act loss.epi.heldout=true \
-                 loss.epi.weight=1 loss.idm.frac=0.1 distractor=rect2 max_steps=60000 run_name=reacher_act_idm
+                 loss.epi.weight=1 loss.warmup.reg=sigreg loss.warmup.frac=0.1 probe=finger_pos distractor=rect2 \
+                 max_steps=60000 run_name=reacher_act_sigwarm
+             ... loss.epi.sigreg_floor=0.003 probe=finger_pos ...   (the floor, no warm-up)
   Warm start: init_from=<run>/<weights file> (under $STABLEWM_HOME/checkpoints) loads a trained model before the
            first step (S0 is still measured on the untrained one). A diagnostic, e.g. whether a representation
            learned without distractors survives training with them; not a from-scratch result.
@@ -155,10 +173,15 @@ def load_cfg(argv):
     cfg.gpu_aug = True  # rectangles, uint8 -> float preprocessing and noise patch on the GPU, on the batch (gpu_aug.py);
     #                     false = in the DataLoader workers, as before. Same images either way (see gpu_aug.py)
     cfg.strided_read = True  # read only the frames a window uses from the h5 file (data_fast.py); same samples
+    cfg.probe = ""  # dataset column (e.g. finger_pos on Reacher) for a linear probe on detached latents (see "Warm-up and floor")
     for k in cli:
         if OmegaConf.select(cfg, k) is None:
             raise KeyError(f"unknown config key {k!r}")
     cfg.merge_with(OmegaConf.from_dotlist([f"{k}={v}" for k, v in cli.items()]))
+    if cfg.probe:  # loaded (and normalised: R^2 does not see an affine rescaling) with the other columns
+        for key in ("keys_to_load", "keys_to_cache"):
+            if cfg.probe not in cfg.data.dataset[key]:
+                cfg.data.dataset[key].append(cfg.probe)
     return cfg
 
 
@@ -350,22 +373,39 @@ def main():
     def boot_weight(step):
         return boot * max(0.0, 1.0 - step / boot_steps) if boot_steps else boot
 
-    # inverse-dynamics warm-up (see "IDM warm-up"): a head outside the model, with its own optimiser
-    idm_frac = float(cfg.loss.idm.frac)
-    assert 0 <= idm_frac <= 1, f"loss.idm.frac={idm_frac} must be in [0, 1]"
-    assert idm_frac == 0 or use_epi, "loss.idm is the warm-up of the epi arms (loss.reg=epi)"
-    idm_steps, idm_head = round(idm_frac * cfg.max_steps), None
-    if idm_frac > 0:
-        idm_head = InverseDynamicsHead(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
-                                       cfg.loss.idm.hidden).to(dev).train()
-        idm_opt = torch.optim.AdamW(idm_head.parameters(), lr=cfg.loss.idm.lr, fused=True)
+    # warm-up, floor and probes (see "Warm-up and floor"); the heads live outside the model, with their own optimiser
+    warm_reg, warm_frac = cfg.loss.warmup.reg, float(cfg.loss.warmup.frac)
+    assert warm_reg in ("idm", "sigreg"), f"loss.warmup.reg={warm_reg} must be idm or sigreg"
+    assert 0 <= warm_frac <= 1, f"loss.warmup.frac={warm_frac} must be in [0, 1]"
+    assert warm_frac == 0 or use_epi, "loss.warmup is the warm-up of the epi arms (loss.reg=epi)"
+    warm_w = float(cfg.loss.warmup.weight) or {"idm": 1.0, "sigreg": 0.09}[warm_reg]
+    warm_steps = round(warm_frac * cfg.max_steps)
+    floor = float(cfg.loss.epi.sigreg_floor)
+    assert floor == 0 or use_epi, "loss.epi.sigreg_floor is part of the epi loss (loss.reg=epi)"
+    idm_head = probe_head = None
+    heads = []
+    with torch.random.fork_rng():  # the model's RNG stream (dropout, SIGReg's projections) stays as without them
+        if warm_frac > 0 or cfg.probe:
+            idm_head = InverseDynamicsHead(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
+                                           cfg.loss.idm.hidden).to(dev).train()
+            heads.append(idm_head)
+        if cfg.probe:
+            probe_head = torch.nn.Linear(cfg.model.projector.output_dim, data.dataset.get_dim(cfg.probe)).to(dev)
+            heads.append(probe_head)
+    if heads:
+        head_opt = torch.optim.AdamW([q for h in heads for q in h.parameters()], lr=cfg.loss.idm.lr, fused=True)
 
     def idm_loss(irows, detach):
-        """MSE of the head's a_t from (z_t, z_{t+1}); detach=True trains the head only (the phase-2 probe)."""
+        """MSE of the head's a_t from (z_t, z_{t+1}); detach=True trains the head only (the probe)."""
         z, z_next, a_ = irows
         if detach:
             z, z_next = z.detach(), z_next.detach()
         return (idm_head(z, z_next) - a_).pow(2).mean()
+
+    def probe_err(flat, ptgt):
+        """Per-dimension MSE of the linear probe from detached z_t to the probe column, and its R^2 on this batch."""
+        err = (probe_head(flat.detach()) - ptgt).pow(2).mean(0)
+        return err, 1 - err.detach() / ptgt.var(0, unbiased=False).clamp_min(1e-8)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.optimizer.lr, weight_decay=cfg.optimizer.weight_decay, fused=True)
     T, warm = cfg.max_steps, max(1, int(0.01 * cfg.max_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(
@@ -377,14 +417,19 @@ def main():
     OmegaConf.save(cfg, out_dir / "config.yaml")
     print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} stale_noise={cfg.stale_noise} steps={T} train={len(train_set)} val={len(val_set)} "
           f"params={sum(p.numel() for p in model.parameters()) / 1e6:.1f}M", flush=True)
-    if idm_head is not None:
-        print(f"[{cfg.run_name}] IDM warm-up: steps 1-{idm_steps} use pred + {cfg.loss.idm.weight} * idm, then the "
-              f"{target} score (head {sum(p.numel() for p in idm_head.parameters()) / 1e3:.0f}k params, lr {cfg.loss.idm.lr})", flush=True)
+    if warm_steps:
+        print(f"[{cfg.run_name}] {warm_reg} warm-up: steps 1-{warm_steps} use pred + {warm_w} * {warm_reg}, then the "
+              f"{target} score", flush=True)
+    if floor:
+        print(f"[{cfg.run_name}] SIGReg floor: + {floor} * SIGReg at every epi step", flush=True)
+    if heads:
+        print(f"[{cfg.run_name}] probes on detached latents: idm" + (f", linear z_t -> {cfg.probe}" if cfg.probe else "")
+              + f" (lr {cfg.loss.idm.lr}; not part of the model's loss)", flush=True)
     print(f"[{cfg.run_name}] workers: {[n for n, _ in data.transforms]} | on GPU: {gpu_aug} | strided_read={cfg.strided_read}", flush=True)
 
     def forward(batch, sig=True):
-        """Prediction loss, SIGReg (None if not sig: the epi arms only log it), all embeddings, the score's rows,
-        the inverse-dynamics rows."""
+        """Prediction loss, SIGReg (None if not sig), all embeddings [B*T, D], the score's rows, the inverse-dynamics
+        rows, the probe column [B*T, k] (None without a probe)."""
         batch = {k: v.to(dev, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
         if gpu_aug is not None:  # rectangles, preprocessing, noise patch on the GPU (the workers ship uint8 frames)
             batch = gpu_aug(batch)
@@ -397,8 +442,9 @@ def main():
         l_pred = (pred.float() - emb[:, P:]).pow(2).mean()
         l_sig = sigreg(emb.transpose(0, 1)) if sig else None
         flat = emb.reshape(-1, emb.size(-1))
+        ptgt = batch[cfg.probe].reshape(flat.shape[0], -1).float() if cfg.probe else None
         return (l_pred, l_sig, flat, reg_rows(emb, batch["pixels"], batch["action"], target),
-                idm_rows(emb, batch["action"]))
+                idm_rows(emb, batch["action"]), ptgt)
 
     # ---- S0: epiplexity of the untrained model on four training batches (EpiJEPA's normaliser)
     model.train()
@@ -445,11 +491,15 @@ def main():
             ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             ev0.record()
             log_now = (step + 1) % cfg.log_every == 0 or step == 0
-            l_pred, l_sig, flat, rows, irows = forward(batch, sig=log_now or not use_epi)
-            warmup = step < idm_steps  # this step is in the IDM phase (never, unless loss.idm.frac > 0)
-            if warmup:  # inverse dynamics is the anti-collapse term; the score is not computed
-                l_idm = idm_loss(irows, detach=False)
-                loss = l_pred + cfg.loss.idm.weight * l_idm
+            warmup = step < warm_steps  # this step is in the warm-up (never, unless loss.warmup.frac > 0)
+            sig_now = log_now or not use_epi or floor > 0 or (warmup and warm_reg == "sigreg")
+            l_pred, l_sig, flat, rows, irows, ptgt = forward(batch, sig=sig_now)
+            if warmup:  # the warm-up's term is the anti-collapse term; the score is not computed
+                if warm_reg == "idm":
+                    l_idm = idm_loss(irows, detach=False)
+                    loss = l_pred + warm_w * l_idm
+                else:
+                    loss = l_pred + warm_w * l_sig
                 bw = 0.0
             elif use_epi:
                 # the CNN reservoir runs in bf16 as in EpiWM; the latent readout stays fp32 (gradients flow through it)
@@ -460,24 +510,28 @@ def main():
                 if bw > 0:
                     sb = boot_fn(rows).float() / S0_boot
                     loss = loss - bw * sb
+                if floor:
+                    loss = loss + floor * l_sig
             else:
                 loss = l_pred + cfg.loss.sigreg.weight * l_sig
-            total = loss
-            if idm_head is not None and not warmup:  # the probe: trains the head only, no gradient to the model
+            total = loss  # + the probes' losses, which train their heads only (no gradient to the model)
+            if idm_head is not None and not (warmup and warm_reg == "idm"):
                 l_idm = idm_loss(irows, detach=True)
-                total = loss + l_idm
+                total = total + l_idm
+            if probe_head is not None:
+                p_err, p_r2 = probe_err(flat, ptgt)
+                total = total + p_err.mean()
             bad |= ~torch.isfinite(total.detach())
             opt.zero_grad(set_to_none=True)
-            if idm_head is not None:
-                idm_opt.zero_grad(set_to_none=True)
+            if heads:
+                head_opt.zero_grad(set_to_none=True)
             total.backward()
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); sched.step(); step += 1
-            if idm_head is not None:
-                idm_opt.step()
-                if step == idm_steps and step < T:
-                    print(f"[{cfg.run_name}] step {step}: IDM warm-up over, switching to the {target} score "
-                          "(the IDM head keeps training on detached latents as a probe)", flush=True)
+            if heads:
+                head_opt.step()
+            if warm_steps and step == warm_steps and step < T:
+                print(f"[{cfg.run_name}] step {step}: {warm_reg} warm-up over, switching to the {target} score", flush=True)
             ev1.record()
             win["events"].append((ev0, ev1)); win["n"] += 1
             win["wall"] += time.perf_counter() - t_last
@@ -495,8 +549,12 @@ def main():
                            gpu_ms=sum(a.elapsed_time(b) for a, b in win["events"]) / n,
                            data_frac=win["wait"] / max(win["wall"], 1e-9))
                 win = dict(wait=0.0, wall=0.0, n=0, events=[])
-                if idm_head is not None:  # idm: the warm-up loss in phase 1, the detached probe in phase 2
-                    row.update(idm=float(l_idm.detach()), phase=1 if warmup else 2)
+                if warm_steps:
+                    row["phase"] = 1 if warmup else 2
+                if idm_head is not None:  # the idm warm-up's loss, or the detached probe
+                    row["idm"] = float(l_idm.detach())
+                if probe_head is not None:  # R^2 of the linear probe, before its update on this batch
+                    row["probe_r2"] = float(p_r2.mean())
                 if boot:  # the bootstrap term as it entered this step's loss (0 once its weight has decayed away)
                     row.update(boot=float(sb.detach()) if bw > 0 else 0.0, boot_w=bw)
                 if heldout:  # the in-sample score of the same batch: epi_in - epi_ratio is the credit given to noise
@@ -511,9 +569,10 @@ def main():
                 with torch.no_grad():  # 20 validation batches
                     vals, val_it = [], iter(val_dl)
                     for i, vb in enumerate(val_it):
-                        vp, vs, vflat, vrows, virows = forward(vb)
+                        vp, vs, vflat, vrows, virows, vptgt = forward(vb)
                         vals.append((float(vp), float(vs), float(score_fn(vrows)) / S0, effective_rank(vflat))
-                                    + ((float(idm_loss(virows, detach=True)),) if idm_head is not None else ()))
+                                    + ((float(idm_loss(virows, detach=True)),) if idm_head is not None else ())
+                                    + ((float(probe_err(vflat, vptgt)[1].mean()),) if probe_head is not None else ()))
                         if i == 19:
                             break
                     del val_it  # shuts its workers down
@@ -521,10 +580,12 @@ def main():
                 val = dict(step=step, val_pred=v[0], val_sigreg=v[1], val_epi_ratio=v[2], val_erank=v[3])
                 if idm_head is not None:
                     val["val_idm"] = v[4]
+                if probe_head is not None:
+                    val["val_probe_r2"] = v[-1]
                 print(f"[{cfg.run_name}] VAL " + " ".join(f"{k}={x:.4g}" if isinstance(x, float) else f"{k}={x}" for k, x in val.items()), flush=True)
                 log.append(val)
                 save_pretrained(model, run_name=cfg.run_name, config=cfg.model, filename=f"weights_step{step}.pt")
-                json.dump(dict(S0=S0, S0_boot=S0_boot, idm_steps=idm_steps, log=log), open(out_dir / "train_log.json", "w"))
+                json.dump(dict(S0=S0, S0_boot=S0_boot, warm_steps=warm_steps, log=log), open(out_dir / "train_log.json", "w"))
                 model.train()
             t_last = time.perf_counter()  # logging, validation and checkpointing are not counted as the next step's wait
             if step >= T:

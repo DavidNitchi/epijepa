@@ -42,12 +42,22 @@ zi, zni, ai = train.idm_rows(emb, act)  # inverse dynamics: (z_t, z_{t+1}, a_t),
 assert zi.shape == (B * (T - 1), D) and torch.equal(ai[:, 0], zi[:, 0]) and torch.equal(zni[:, 0], zi[:, 0] + 1)
 print("pairing ok")
 
-# inverse-dynamics warm-up (loss.idm): config, head shape, gradient to the latents only when attached
+# warm-up, floor and probes (train.py "Warm-up and floor"): config, head shape, gradient to the latents only when attached
 from module import InverseDynamicsHead  # noqa: E402
 
-assert train.load_cfg(base).loss.idm.frac == 0, "the IDM warm-up must be off by default"
-ci = train.load_cfg(base + ["loss.epi.target=latent_act", "loss.idm.frac=0.1", "loss.idm.weight=2"])
-assert (ci.loss.idm.frac, ci.loss.idm.weight) == (0.1, 2)
+c0 = train.load_cfg(base)
+assert (c0.loss.warmup.frac, c0.loss.epi.sigreg_floor, c0.probe) == (0, 0, ""), "warm-up, floor and probe must be off by default"
+ci = train.load_cfg(base + ["loss.epi.target=latent_act", "loss.warmup.reg=sigreg", "loss.warmup.frac=0.1",
+                            "loss.epi.sigreg_floor=0.003", "probe=finger_pos"])
+assert (ci.loss.warmup.reg, ci.loss.warmup.frac, ci.loss.epi.sigreg_floor) == ("sigreg", 0.1, 0.003)
+assert "finger_pos" in ci.data.dataset.keys_to_load and "finger_pos" in ci.data.dataset.keys_to_cache
+assert "finger_pos" not in c0.data.dataset.keys_to_load
+probe = torch.nn.Linear(192, 2)
+e = torch.randn(4, 4, 192, requires_grad=True)
+(probe(e.reshape(-1, 192).detach()) - torch.randn(16, 2)).pow(2).mean().backward()
+assert e.grad is None and probe.weight.grad is not None, "the linear probe must not reach the encoder"
+e = torch.randn(4, 4, 192, requires_grad=True)
+head = InverseDynamicsHead(192, 10, ci.loss.idm.hidden)
 e = torch.randn(4, 4, 192, requires_grad=True)
 head = InverseDynamicsHead(192, 10, ci.loss.idm.hidden)
 zi, zni, ai = train.idm_rows(e, torch.randn(4, 4, 10))

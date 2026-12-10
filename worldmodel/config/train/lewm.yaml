@@ -55,13 +55,18 @@ loss:
     boot_steps: 0      # ... decayed linearly to zero over this many steps (0 = constant weight)
     heldout: false     # true = cross-fitted score: fit the readout on each half of the batch's windows and count
                        # only what both fits agree on, so unpredictable embeddings earn ~0 (any target)
-  idm:                 # inverse-dynamics warm-up (epi arms): for the first frac * max_steps steps the anti-collapse
-                       # term is weight * MSE(head(z_t, z_{t+1}), a_t) instead of the epi score; then the epi score
-                       # takes over and the head keeps training on detached latents as a probe (logged as idm)
-    frac: 0.0          # fraction of max_steps in the IDM phase (0 = off, every run as before)
-    weight: 1.0        # loss = pred + weight * idm during that phase
+    sigreg_floor: 0.0  # constant SIGReg weight added to the epi loss at every epi step (0 = off): a floor under the
+                       # latent's rank whose gradient does not vanish at the collapsed state (train.py "Warm-up and floor")
+  warmup:              # epi arms: for the first frac * max_steps steps the anti-collapse term is `reg` instead of the
+                       # epi score, then the epi score takes over (hard switch)
+    reg: idm           # idm    weight * MSE(head(z_t, z_{t+1}), a_t)   (inverse dynamics, loss.idm's head)
+                       # sigreg weight * SIGReg(z)                       (LeWM's regulariser)
+    frac: 0.0          # fraction of max_steps in the warm-up (0 = off, every run as before)
+    weight: 0.0        # 0 = the default for reg: idm 1.0, sigreg 0.09 (LeWM's)
+  idm:                 # the inverse-dynamics head: trained with gradient into the model in an idm warm-up, otherwise on
+                       # detached latents as a probe (logged as idm) whenever a warm-up or `probe` is on
     hidden: 512        # hidden width of the head's MLP
-    lr: 0.001          # the head's own AdamW, constant (the model's optimiser and schedule are untouched)
+    lr: 0.001          # the probe heads' own AdamW, constant (the model's optimiser and schedule are untouched)
   sigreg:
     weight: 0.09
     kwargs:
