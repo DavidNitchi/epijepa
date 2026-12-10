@@ -169,3 +169,20 @@ def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, hel
     z = z.detach() if detach_inputs else z
     h = action_centred(reservoir, z, a) if centre_actions else reservoir(z.float(), a.float())
     return heldout_score(z_next, h) if heldout else score(z_next, ridge_map(h))
+
+
+def pixel_act_epiplexity(z, a, y, reservoir, heldout=True):
+    """Score of a FIXED target y (frozen random-CNN features of the frame change, R(x_{t+1}) - R(x_t)) against the
+    action-centred features of (z_t, a_t): how much of what the action does to the image becomes readable once
+    the observer knows z_t.
+
+    Same readout and log-det as latent_act; only the target differs. Whatever the encoder does, the target keeps the
+    action's effect on the frame, so the action's average effect is explained even by a z_t that carries none of
+    the controlled object (S > 0 at the collapsed state), and the pose-dependent rest can only be explained by
+    putting the pose into z_t: the score's gradient does not vanish where latent_act's does (its target, z_{t+1} - z_t,
+    shrinks with what the encoder leaves out). Content that moves the same way under every action (sliding
+    distractors) has zero covariance with the centred features, as in latent_act. The gradient enters through the
+    features only: y must carry none.
+    """
+    assert not y.requires_grad, "pixel_act's target is fixed: compute it without gradient"
+    return latent_dynamics_epiplexity(z, a, y, reservoir, False, heldout, centre_actions=True)

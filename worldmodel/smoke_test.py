@@ -15,13 +15,14 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train  # noqa: E402
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402
-                        heldout_score, latent_dynamics_epiplexity)
+                        heldout_score, latent_dynamics_epiplexity, pixel_act_epiplexity)
 
 torch.manual_seed(0)
 base = ["data=tworoom", "model=epi", "loss.reg=epi"]
 cfg = train.load_cfg(base)
 assert (cfg.loss.epi.target, cfg.loss.epi.detach_inputs, cfg.loss.epi.heldout) == ("frame", False, False), "defaults must stay EpiWM"
 assert train.load_cfg(base + ["loss.epi.target=latent"]).loss.epi.target == "latent"
+assert train.load_cfg(base + ["loss.epi.target=pixel_act"]).loss.epi.target == "pixel_act"
 
 # pairing, with ids 10*window + time written into every tensor
 B, T, D = 5, 4, 3
@@ -38,6 +39,8 @@ assert torch.equal(train.reg_rows(emb, pix, act, "latent_delta")[2], torch.ones(
 z, a, dz = train.reg_rows(emb, pix, act, "latent_skip")  # input frames 1 .. T-2, target = frame after minus frame before
 assert z.shape == (B * (T - 2), D) and torch.equal(a[:, 0], z[:, 0]) and (z[:, 0] % 10).tolist() == [1.0, 2.0] * B
 assert torch.equal(dz, torch.full((B * (T - 2), D), 2.0))
+z, a, dy = train.reg_rows(emb, 3 * ids[..., None].expand(B, T, 4), act, "pixel_act")  # `pixels` = CNN features
+assert z.shape == (B * (T - 1), D) and torch.equal(a[:, 0], z[:, 0]) and torch.equal(dy, torch.full((B * (T - 1), 4), 3.0))
 zi, zni, ai = train.idm_rows(emb, act)  # inverse dynamics: (z_t, z_{t+1}, a_t), same pairs as the latent targets
 assert zi.shape == (B * (T - 1), D) and torch.equal(ai[:, 0], zi[:, 0]) and torch.equal(zni[:, 0], zi[:, 0] + 1)
 print("pairing ok")
@@ -52,6 +55,8 @@ ci = train.load_cfg(base + ["loss.epi.target=latent_act", "loss.warmup.reg=sigre
 assert (ci.loss.warmup.reg, ci.loss.warmup.frac, ci.loss.epi.sigreg_floor) == ("sigreg", 0.1, 0.003)
 assert "finger_pos" in ci.data.dataset.keys_to_load and "finger_pos" in ci.data.dataset.keys_to_cache
 assert "finger_pos" not in c0.data.dataset.keys_to_load
+cpx = train.load_cfg(base + ["loss.epi.target=latent_act", "loss.warmup.reg=pixel_act", "loss.warmup.frac=0.2"])
+assert (cpx.loss.warmup.reg, cpx.loss.warmup.frac) == ("pixel_act", 0.2)
 probe = torch.nn.Linear(192, 2)
 e = torch.randn(4, 4, 192, requires_grad=True)
 (probe(e.reshape(-1, 192).detach()) - torch.randn(16, 2)).pow(2).mean().backward()
@@ -101,6 +106,23 @@ for target, detach in (("frame", False), ("next", False), ("latent", False), ("l
     assert torch.isfinite(sh) and torch.isfinite(gh).all() and gh.abs().sum() > 0, (target, "heldout")
     print(f"target={target:12s} detach_inputs={detach!s:5s} rows={rows[0].shape[0]:3d} S={float(s):7.2f} "
           f"held-out S={float(sh):7.2f} grad reaches frames {want}")
+
+# pixel_act: the CNN's view of the frame change as a fixed target; the gradient reaches the input frames only
+with torch.no_grad():
+    pf = cnn(batch["pixels"].reshape(-1, *batch["pixels"].shape[2:])).view(B, T, -1)
+rows = train.reg_rows(emb, pf, batch["action"], "pixel_act")
+assert not rows[2].requires_grad
+for ho in (False, True):
+    s = pixel_act_epiplexity(*rows, lat, heldout=ho)
+    g = torch.autograd.grad(s, emb, retain_graph=True)[0].abs().sum(-1).mean(0)
+    assert torch.isfinite(s) and torch.isfinite(g).all() and (ho or s > 0), ("pixel_act", ho, s)
+    assert [int(v > 0) for v in g] == [1, 1, 1, 0], ("pixel_act", ho, g)
+try:
+    pixel_act_epiplexity(rows[0], rows[1], rows[2].clone().requires_grad_(), lat)
+    raise RuntimeError("pixel_act must refuse a target that carries gradient")
+except AssertionError:
+    pass
+print(f"target=pixel_act    rows={rows[0].shape[0]:3d} held-out S={float(s):7.2f} grad reaches frames [1, 1, 1, 0]")
 
 # deeper latent reservoir (loss.epi.latent_depth=2): same first/last layers as depth 1, score and gradient sane
 lat2 = LatentReservoir(cfg.model.projector.output_dim, A, cfg.loss.epi.width, cfg.loss.epi.reservoir_seed, depth=2).eval()
@@ -176,6 +198,28 @@ hc, n = action_centred(lat10, zt, at), len(zt) // 2
 i = 5; allpairs = lat10(zt[i:i + 1].expand(n, -1), at[:n])
 assert torch.allclose(hc[i], lat10(zt[i:i + 1], at[i:i + 1])[0] - allpairs.mean(0), atol=1e-5)
 print(f"action-centred score ok (in-sample it would pay {s_in:.0f} bits for noise)")
+# pixel_act on a fixed target in which an action-driven state AND an action-independent mover both move (the frame
+# change as the CNN sees it). The mover alone earns ~0 (centring); a latent blind to the state still earns the
+# action's state-averaged effect (l0 > 0, what lets the score pull the state in); a latent with the state earns more.
+px = {k: [] for k in ("state", "blind", "mover_only")}
+with torch.no_grad():
+    for seed in range(8):
+        g = torch.Generator().manual_seed(seed)
+        ak = torch.randn(128, 4, 10, generator=g)
+        pos = torch.cumsum(torch.cat([torch.rand(128, 1, 2, generator=g) * 2 - 1, 0.1 * ak[:, :-1, :2]], 1), 1)
+        phase = torch.rand(128, 1, generator=g) * 6.2832 + 0.5 * torch.arange(4)
+        mov = torch.stack([phase.cos(), phase.sin()], -1)
+        code = lambda x, d: torch.tanh(x @ (1.5 * torch.randn(x.shape[-1], d, generator=g)) + torch.randn(d, generator=g))
+        zs, zm, ys, ym = code(pos, 96), code(mov, 96), code(pos, 192), code(mov, 192)
+        rot = torch.linalg.qr(torch.randn(192, 192, generator=g))[0]
+        z_state = torch.cat([zs, zm], -1) @ rot
+        z_blind = torch.cat([torch.randn(128, 1, 96, generator=g).expand(128, 4, 96), zm], -1) @ rot
+        S = lambda zk, y: float(pixel_act_epiplexity(*train.reg_rows(zk, y, ak, "pixel_act"), lat10, heldout=True))
+        px["state"].append(S(z_state, ys + ym)); px["blind"].append(S(z_blind, ys + ym)); px["mover_only"].append(S(z_state, ym))
+px = {k: sum(v) / len(v) for k, v in px.items()}
+print("pixel_act held-out score: " + "  ".join(f"{k}={v:.2f}" for k, v in px.items()))
+assert px["state"] > px["blind"] > 0.2 * px["state"], px
+assert abs(px["mover_only"]) < 0.3 * px["state"], px
 (l_pred - cfg.loss.epi.weight * s / float(s.detach())).backward()
 assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
 # noise distractor: one independent patch per frame, nothing else touched, same call in train and eval layouts

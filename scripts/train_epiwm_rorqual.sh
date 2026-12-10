@@ -76,9 +76,10 @@
 #   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
 #   # warm-up and floor (any epi arm, any env; meant for latent_act; train.py "Warm-up and floor"):
-#   #   WARM_REG=idm|sigreg WARM_FRAC=<f> [WARM_W=<w>]  the first f of the steps use pred + w * idm or pred + w * SIGReg
+#   #   WARM_REG=idm|sigreg|pixel_act WARM_FRAC=<f> [WARM_W=<w>]  the first f of the steps use pred + w * idm,
+#   #                pred + w * SIGReg or pred - w * S_pixel_act / S0_px
 #   #                instead of the score, then the score (loss.warmup.*; w defaults: idm 1, sigreg 0.09). Tagged
-#   #                _idm<f> / _sigwarm<f>, plus w<w> if w is not the default. IDM_FRAC=<f> = WARM_REG=idm WARM_FRAC=<f>
+#   #                _idm<f> / _sigwarm<f> / _pxwarm<f>, plus w<w> if w is not the default. IDM_FRAC=<f> = WARM_REG=idm WARM_FRAC=<f>
 #   #   SIGFLOOR=<w>  + w * SIGReg at every epi step (loss.epi.sigreg_floor). Tagged _sigfloor<w>
 #   #   PROBE=<col>   linear probe of the detached latent onto a dataset column, logged as probe_r2 (and an idm probe).
 #   #                Diagnostic only, no tag. The Reacher wrapper sets PROBE=finger_pos
@@ -137,7 +138,7 @@ DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = co
                                    # Moving rectangles (CF-JEPA; TwoRoom, Reacher): rect2, rect<N>. 0 = off
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
-D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
+D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* || "$ARM" == pixel_act ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
 STALE="${STALE:-0}"                # training only (any arm): probability, per frame, of noising everything that did not
                                    # change within the window (train.py stale_noise). 0 = off
 STALE_CELLS="${STALE_CELLS:-1}"    # ... and the fraction of the unchanged 14-px cells noised on such a frame
@@ -145,7 +146,7 @@ S_TAG=""
 if [ "$STALE" != 0 ]; then
     S_TAG="_stale$STALE"; if [ "$STALE_CELLS" != 1 ]; then S_TAG="${S_TAG}c$STALE_CELLS"; fi
 fi
-WARM_REG="${WARM_REG:-idm}"        # epi arms: the warm-up's anti-collapse term, idm or sigreg (loss.warmup.reg)
+WARM_REG="${WARM_REG:-idm}"        # epi arms: the warm-up's anti-collapse term, idm, sigreg or pixel_act (loss.warmup.reg)
 WARM_FRAC="${WARM_FRAC:-${IDM_FRAC:-0}}"  # ... fraction of the steps it runs for (loss.warmup.frac). 0 = off
 WARM_W="${WARM_W:-${IDM_W:-0}}"    # ... its weight (loss.warmup.weight); 0 = the default (idm 1, sigreg 0.09)
 I_TAG=""
@@ -153,7 +154,8 @@ if [ "$WARM_FRAC" != 0 ] && [ "$ARM" != sigreg ]; then
     case "$WARM_REG" in
         idm)    I_TAG="_idm$WARM_FRAC";    DEF_W=1 ;;
         sigreg) I_TAG="_sigwarm$WARM_FRAC"; DEF_W=0.09 ;;
-        *) echo "ERROR: unknown WARM_REG '$WARM_REG' (idm sigreg)"; exit 1 ;;
+        pixel_act) I_TAG="_pxwarm$WARM_FRAC"; DEF_W=1 ;;
+        *) echo "ERROR: unknown WARM_REG '$WARM_REG' (idm sigreg pixel_act)"; exit 1 ;;
     esac
     if [ "$WARM_W" != 0 ] && [ "$WARM_W" != "$DEF_W" ]; then I_TAG="${I_TAG}w$WARM_W"; fi
 fi
@@ -163,9 +165,9 @@ PROBE="${PROBE:-}"                 # any arm: dataset column for the detached li
 RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${F_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
-    frame|next|latent|latent_delta|latent_skip|latent_act)
+    frame|next|latent|latent_delta|latent_skip|latent_act|pixel_act)
         ARM_ARGS=(model=epi loss.reg=epi "loss.epi.target=$ARM" "loss.epi.weight=$WEIGHT") ;;
-    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act sigreg)"; exit 1 ;;
+    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act pixel_act sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi

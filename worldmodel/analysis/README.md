@@ -124,3 +124,13 @@ python probes.py                                                     # probes/ (
 
 `collect.py` reads our raw research logs, which are not in the repo; its outputs are. The other scripts only need
 the checkpoints and LeWM's datasets.
+
+## Reacher with moving distractors (dataset only, no checkpoints)
+
+Two CPU checks behind `../docs/reacher_collapse.md`, the write-up of why the action-centred score collapses onto the
+sliding rectangles on Reacher and what the `pixel_act` target changes:
+
+```bash
+python action_identifiability.py --out ident.json   # IDM ceiling, action/frame alignment, rho_A from the true state
+python pixel_act_check.py --out pixact.json         # what pixel_act pays for and pulls toward, clean vs rect2 frames
+```

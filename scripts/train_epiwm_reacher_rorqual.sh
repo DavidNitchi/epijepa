@@ -54,6 +54,17 @@
 #   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.003,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.01,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,SIGFLOOR=0.003 scripts/train_epiwm_reacher_rorqual.sh     # clean control
+#   # 2c. The SIGReg warm-up (_sigwarm0.1) kept erank ~45 but never put the arm in the latent (probe_r2 ~ 0 for all
+#   #     6000 steps): the rectangles fill the budget, and every latent-space score can hold the arm but not create
+#   #     it (worldmodel/docs/reacher_collapse.md). pixel_act scores the same action-centred features against a
+#   #     FIXED target, the frozen CNN's view of the frame change, so its gradient does not vanish without the arm.
+#   #     First, on the login node (minutes; is there a pose-averaged action effect, and does the pose add to it?):
+#   #       python worldmodel/analysis/pixel_act_check.py --out pixact.json
+#   #     then pixel_act as the score (lambda 1 and 3), and as a 20% warm-up before latent_act; px_ratio is logged
+#   #     in the warm-up run, probe_r2 in all of them (read both at 3-5k steps, and after the switch at 12k).
+#   sbatch --array=0-1 --export=ALL,ARMS=pixel_act,HELDOUT=1,WEIGHTS="1 3",DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
+#   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,WARM_REG=pixel_act,WARM_FRAC=0.2,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
+#   sbatch --export=ALL,ARMS=pixel_act,HELDOUT=1,WEIGHTS=1 scripts/train_epiwm_reacher_rorqual.sh    # clean control
 #   # 3. the SIGReg baseline (LeWM), the like-for-like check on the 0.86 and 0.07 above
 #   sbatch --export=ALL,ARMS=sigreg scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,ARMS=sigreg,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh

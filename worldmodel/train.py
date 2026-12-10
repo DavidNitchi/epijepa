@@ -47,11 +47,13 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            (the ratio) and boot_w. EXPERIMENTAL: in a small stand-in (ViT encoder, Reacher frames with rect2)
            w = 0.1 constant and w = 0.3 decayed did not prevent the collapse; it also pays for the distractors.
   Warm-up and floor (epi arms; meant for latent_act, whose score can hold the task state but not create it):
-           loss.warmup.reg=<idm|sigreg> loss.warmup.frac=<f>: for the first round(f * max_steps) steps the
+           loss.warmup.reg=<idm|sigreg|pixel_act> loss.warmup.frac=<f>: for the first round(f * max_steps) steps the
            anti-collapse term is not the epi score but
              idm     pred + w * MSE(head(z_t, z_{t+1}), a_t)   (w default 1; module.InverseDynamicsHead, a_t the
                      normalised action block the predictor sees, the pairs of reg_rows, never across a window)
              sigreg  pred + w * SIGReg(z)                      (w default 0.09, LeWM's)
+             pixel_act  pred - w * S_px / S0_px                (w default 1; the Epi-pix score below, S0_px its own
+                     untrained normaliser; px_ratio = S_px / S0_px is logged in both phases)
            (w = loss.warmup.weight), then the loss switches, hard, to the epi arm's (pred - lambda * S / S0). S0 is
            still measured on the untrained model. loss.epi.sigreg_floor=<w_s> instead adds w_s * SIGReg(z) to the
            epi loss at every epi step. Why: with distractors that are predictable on their own (Reacher, rect2) the
@@ -65,8 +67,14 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            whose slope does not vanish at the collapsed state (SIGReg penalises a low-rank latent), but it also
            keeps the rectangles, so it must stay small (LeWM's 0.09 makes the latent isotropic). Measured: the idm
            warm-up never left the action mean (idm = 1.00 throughout, so no gradient reached the encoder): a
-           frameskip-5 block is 10 i.i.d. actions of which ~2 combinations move the arm between two frames, and the
-           velocity, which one frame does not show, dominates the displacement.
+           frameskip-5 block is 10 i.i.d. actions of which ~2 combinations move the arm between two frames, so even
+           the true state caps the IDM's R^2 at 0.165 (0.176 from three frames; analysis/action_identifiability.py).
+           The action itself is not the problem: it explains rho_A ~ 0.67 of the fingertip's change over one block
+           (0.73 over two), while the velocity explains only ~0.15. The sigreg warm-up (0.1, lambda 1 and 3) kept
+           erank ~45 but never put the arm in the latent: probe_r2 ~ 0, idm ~ 1 and the latent_act epi_ratio ~ 0
+           for all 6000 steps (the rectangles fill the budget), and after the switch erank fell to ~2.5 by step 10k.
+           So with rect2 the problem is creating the arm, not holding it: a seed from any objective that the
+           rectangles alone satisfy (pred, SIGReg, a latent-space score) is empty.
            Probes, never part of the loss of the model: an idm head (on whenever a warm-up or `probe` is on) trains
            on DETACHED latents outside an idm warm-up, so `idm` < 1 says the latent pair identifies the action;
            probe=<column> (e.g. finger_pos on Reacher) adds a linear head from detached z_t to that dataset column,
@@ -77,6 +85,26 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
                  loss.epi.weight=1 loss.warmup.reg=sigreg loss.warmup.frac=0.1 probe=finger_pos distractor=rect2 \
                  max_steps=60000 run_name=reacher_act_sigwarm
              ... loss.epi.sigreg_floor=0.003 probe=finger_pos ...   (the floor, no warm-up)
+  Epi-pix: loss.epi.target=pixel_act, with loss.epi.heldout=true. latent_act's action-centred features of (z_t, a_t)
+           and its held-out log-det, scored against a FIXED target: the change of the frozen CNN reservoir's view
+           of the frame, R(x_{t+1}) - R(x_t) (epiplexity.pixel_act_epiplexity; the reservoir is the frame arm's,
+           run once per batch without gradient). Content that moves the same way under every action (sliding
+           rectangles) has zero covariance with the centred features, as in latent_act. The difference is at the
+           collapsed state: latent_act's target z_{t+1} - z_t shrinks with what the encoder leaves out, so with the
+           controlled object at amplitude eps in z the explained eigenvalue is l ~ eps^2 and dS/deps -> 0; here the
+           target keeps the object's motion whatever the encoder does, the action's pose-averaged effect is read
+           even from a z_t without the object (l0 > 0) and the pose-dependent rest only by encoding the pose, so
+           l ~ l0 + c * eps and dS/deps = eta * c / (1 + eta * l0) at eps = 0. It CREATES the object in the latent
+           where latent_act can only hold it; it does not remove the distractors (the score is neutral on them, the
+           prediction loss still likes them). It needs l0 > 0, i.e. a pose-averaged action effect on the frozen
+           features (analysis/pixel_act_check.py measures it, and the slope, on the dataset's frames). On the
+           smoke test's stand-in the systematic pull toward the state at the collapsed state was non-zero for
+           pixel_act and zero within noise for latent_act, but only ~2% of one batch's gradient: the held-out
+           score's batch-to-batch noise dominates a single step and the pull acts over thousands of steps.
+           See docs/reacher_collapse.md for the Reacher findings that motivate it.
+             python train.py data=dmc model=epi loss.reg=epi loss.epi.target=pixel_act loss.epi.heldout=true \
+                 loss.epi.weight=1 probe=finger_pos distractor=rect2 max_steps=60000 run_name=reacher_pix_rect2
+             ... loss.epi.target=latent_act loss.warmup.reg=pixel_act loss.warmup.frac=0.2 ...   (as a warm-up)
   Warm start: init_from=<run>/<weights file> (under $STABLEWM_HOME/checkpoints) loads a trained model before the
            first step (S0 is still measured on the untrained one). A diagnostic, e.g. whether a representation
            learned without distractors survives training with them; not a from-scratch result.
@@ -142,7 +170,7 @@ from stable_worldmodel.wm.utils import save_pretrained
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
-                        latent_dynamics_epiplexity)
+                        latent_dynamics_epiplexity, pixel_act_epiplexity)
 from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood, rect_env  # noqa: E402
 from data_fast import fast_dataset  # noqa: E402
 from gpu_aug import GpuEdgeRects, GpuPipeline  # noqa: E402
@@ -199,7 +227,7 @@ def effective_rank(z):
     return float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
 
 
-TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act")
+TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act", "pixel_act")
 
 
 def reg_rows(emb, pixels, action, target):
@@ -210,6 +238,8 @@ def reg_rows(emb, pixels, action, target):
     latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta and latent_act score z_{t+1} - z_t instead
                                          (latent_act against action-centred features, see score_fn)
     latent_skip:  (z_t, a_t, z_{t+1} - z_{t-1})   N = B*(T-2): input frames t = 1 .. T-2
+    pixel_act:    (z_t, a_t, R_{t+1} - R_t)       N = B*(T-1); `pixels` must then be the frozen CNN reservoir's
+                                         features of the frames, [B, T, W] (forward computes them once per batch)
     Pairs never cross a window: slice on the time axis BEFORE flattening.
     """
     def flat(t):
@@ -219,6 +249,8 @@ def reg_rows(emb, pixels, action, target):
         return flat(emb), flat(pixels)
     if target == "next":
         return flat(emb[:, :-1]), flat(pixels[:, 1:])
+    if target == "pixel_act":  # a fixed target: the change of the reservoir's view of the frame
+        return flat(emb[:, :-1]), flat(action[:, :-1]), flat(pixels[:, 1:] - pixels[:, :-1])
     if target == "latent_skip":  # the frame before the input is subtracted, never the input itself
         assert emb.shape[1] >= 3, "latent_skip needs windows of at least 3 frames"
         return flat(emb[:, 1:-1]), flat(action[:, 1:-1]), flat(emb[:, 2:] - emb[:, :-2])
@@ -336,7 +368,14 @@ def main():
     assert use_epi == cfg.model.projector["_target_"].endswith("ProjectorBN"), "use model=epi with loss.reg=epi"
     target = cfg.loss.epi.target
     assert target in TARGETS, f"loss.epi.target must be one of {TARGETS}"
-    latent = target.startswith("latent")
+    latent = target.startswith("latent") or target == "pixel_act"  # a random MLP on (z_t, a_t), fp32 readout
+    # pixel_act rows (z_t, a_t, R(x_{t+1}) - R(x_t)) are needed as the target or as the warm-up's score
+    px_warm = cfg.loss.warmup.reg == "pixel_act" and float(cfg.loss.warmup.frac) > 0
+    need_px = target == "pixel_act" or px_warm
+    assert not need_px or cfg.loss.reg == "epi", "pixel_act (target or warm-up) is an epi score: use loss.reg=epi"
+    assert not (target == "pixel_act" and bool(cfg.loss.epi.detach_inputs)), \
+        "pixel_act's gradient enters through the (z_t, a_t) features only: loss.epi.detach_inputs must be false"
+    assert not (px_warm and target == "pixel_act"), "loss.warmup.reg=pixel_act is a warm-up for another target"
 
     # ---- data (as LeWM's train.py)
     data = build_data(cfg)
@@ -346,17 +385,23 @@ def main():
     model = hydra.utils.instantiate(cfg.model).to(dev)
     sigreg = SIGReg(**cfg.loss.sigreg.kwargs).to(dev)
     reservoir = Reservoir(cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).to(dev).eval()  # frozen random CNN
-    if latent:  # frozen random MLP on (z_t, a_t) instead of a CNN on frames
+    if latent or need_px:  # frozen random MLP on (z_t, a_t) instead of a CNN on frames
         lat_res = LatentReservoir(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
                                   cfg.loss.epi.width, cfg.loss.epi.reservoir_seed,
                                   depth=cfg.loss.epi.latent_depth).to(dev).eval()
 
     heldout = bool(cfg.loss.epi.heldout)
-    if use_epi and target == "latent_act" and not heldout:
-        print(f"[{cfg.run_name}] WARNING: target=latent_act with the in-sample score pays for anything that varies "
+    if use_epi and target in ("latent_act", "pixel_act") and not heldout:
+        print(f"[{cfg.run_name}] WARNING: target={target} with the in-sample score pays for anything that varies "
               "(noise and moving distractors included); it is meant to run with loss.epi.heldout=true", flush=True)
 
+    def px_fn(prows, heldout=heldout):
+        """The pixel_act score: action-centred features of (z_t, a_t) against R(x_{t+1}) - R(x_t)."""
+        return pixel_act_epiplexity(*prows, lat_res, heldout)
+
     def score_fn(rows, heldout=heldout):
+        if target == "pixel_act":
+            return px_fn(rows, heldout)
         if latent:
             return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout,
                                               centre_actions=target == "latent_act")
@@ -375,10 +420,10 @@ def main():
 
     # warm-up, floor and probes (see "Warm-up and floor"); the heads live outside the model, with their own optimiser
     warm_reg, warm_frac = cfg.loss.warmup.reg, float(cfg.loss.warmup.frac)
-    assert warm_reg in ("idm", "sigreg"), f"loss.warmup.reg={warm_reg} must be idm or sigreg"
+    assert warm_reg in ("idm", "sigreg", "pixel_act"), f"loss.warmup.reg={warm_reg} must be idm, sigreg or pixel_act"
     assert 0 <= warm_frac <= 1, f"loss.warmup.frac={warm_frac} must be in [0, 1]"
     assert warm_frac == 0 or use_epi, "loss.warmup is the warm-up of the epi arms (loss.reg=epi)"
-    warm_w = float(cfg.loss.warmup.weight) or {"idm": 1.0, "sigreg": 0.09}[warm_reg]
+    warm_w = float(cfg.loss.warmup.weight) or {"idm": 1.0, "sigreg": 0.09, "pixel_act": 1.0}[warm_reg]
     warm_steps = round(warm_frac * cfg.max_steps)
     floor = float(cfg.loss.epi.sigreg_floor)
     assert floor == 0 or use_epi, "loss.epi.sigreg_floor is part of the epi loss (loss.reg=epi)"
@@ -418,8 +463,9 @@ def main():
     print(f"[{cfg.run_name}] reg={cfg.loss.reg} epi.target={cfg.loss.epi.target} heldout={cfg.loss.epi.heldout} distractor={cfg.distractor} stale_noise={cfg.stale_noise} steps={T} train={len(train_set)} val={len(val_set)} "
           f"params={sum(p.numel() for p in model.parameters()) / 1e6:.1f}M", flush=True)
     if warm_steps:
-        print(f"[{cfg.run_name}] {warm_reg} warm-up: steps 1-{warm_steps} use pred + {warm_w} * {warm_reg}, then the "
-              f"{target} score", flush=True)
+        term = f"- {warm_w} * S_px / S0_px" if warm_reg == "pixel_act" else f"+ {warm_w} * {warm_reg}"
+        print(f"[{cfg.run_name}] {warm_reg} warm-up: steps 1-{warm_steps} use pred {term}, then the {target} score",
+              flush=True)
     if floor:
         print(f"[{cfg.run_name}] SIGReg floor: + {floor} * SIGReg at every epi step", flush=True)
     if heads:
@@ -429,7 +475,8 @@ def main():
 
     def forward(batch, sig=True):
         """Prediction loss, SIGReg (None if not sig), all embeddings [B*T, D], the score's rows, the inverse-dynamics
-        rows, the probe column [B*T, k] (None without a probe)."""
+        rows, the probe column [B*T, k] (None without a probe), the pixel_act rows (None unless pixel_act is the
+        target or the warm-up; then they are also the score's rows)."""
         batch = {k: v.to(dev, non_blocking=True) for k, v in batch.items() if torch.is_tensor(v)}
         if gpu_aug is not None:  # rectangles, preprocessing, noise patch on the GPU (the workers ship uint8 frames)
             batch = gpu_aug(batch)
@@ -443,8 +490,14 @@ def main():
         l_sig = sigreg(emb.transpose(0, 1)) if sig else None
         flat = emb.reshape(-1, emb.size(-1))
         ptgt = batch[cfg.probe].reshape(flat.shape[0], -1).float() if cfg.probe else None
-        return (l_pred, l_sig, flat, reg_rows(emb, batch["pixels"], batch["action"], target),
-                idm_rows(emb, batch["action"]), ptgt)
+        prows = None
+        if need_px:  # the frozen CNN's view of every frame, once per batch; the target carries no gradient
+            pix = batch["pixels"]
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                pf = reservoir(pix.reshape(-1, *pix.shape[2:])).float().view(*pix.shape[:2], -1)
+            prows = reg_rows(emb, pf, batch["action"], "pixel_act")
+        rows = prows if target == "pixel_act" else reg_rows(emb, batch["pixels"], batch["action"], target)
+        return l_pred, l_sig, flat, rows, idm_rows(emb, batch["action"]), ptgt, prows
 
     # ---- S0: epiplexity of the untrained model on four training batches (EpiJEPA's normaliser)
     model.train()
@@ -455,6 +508,11 @@ def main():
             s0.append(float(score_fn(forward(next(it))[3], heldout=False)))  # always the in-sample score  # fp32 here; the per-step score runs under bf16 autocast
     S0 = float(np.mean(s0))
     print(f"[{cfg.run_name}] S0={S0:.3f}", flush=True)
+    S0_px = S0 if target == "pixel_act" else 1.0
+    if px_warm:  # the warm-up's own normaliser, measured the same way
+        with torch.no_grad():
+            S0_px = float(np.mean([float(px_fn(forward(next(it))[6], heldout=False)) for _ in range(4)]))
+        print(f"[{cfg.run_name}] S0_px={S0_px:.3f} (pixel_act warm-up)", flush=True)
     S0_boot = 1.0
     if boot:
         with torch.no_grad():
@@ -493,11 +551,14 @@ def main():
             log_now = (step + 1) % cfg.log_every == 0 or step == 0
             warmup = step < warm_steps  # this step is in the warm-up (never, unless loss.warmup.frac > 0)
             sig_now = log_now or not use_epi or floor > 0 or (warmup and warm_reg == "sigreg")
-            l_pred, l_sig, flat, rows, irows, ptgt = forward(batch, sig=sig_now)
+            l_pred, l_sig, flat, rows, irows, ptgt, prows = forward(batch, sig=sig_now)
             if warmup:  # the warm-up's term is the anti-collapse term; the score is not computed
                 if warm_reg == "idm":
                     l_idm = idm_loss(irows, detach=False)
                     loss = l_pred + warm_w * l_idm
+                elif warm_reg == "pixel_act":  # fp32 readout, as the latent scores
+                    sp = px_fn(prows).float() / S0_px
+                    loss = l_pred - warm_w * sp
                 else:
                     loss = l_pred + warm_w * l_sig
                 bw = 0.0
@@ -551,6 +612,9 @@ def main():
                 win = dict(wait=0.0, wall=0.0, n=0, events=[])
                 if warm_steps:
                     row["phase"] = 1 if warmup else 2
+                if px_warm:  # the pixel_act score (the warm-up's term in phase 1; a label-free arm detector after it)
+                    with torch.no_grad():
+                        row["px_ratio"] = float(sp) if warmup else float(px_fn([r.detach() for r in prows])) / S0_px
                 if idm_head is not None:  # the idm warm-up's loss, or the detached probe
                     row["idm"] = float(l_idm.detach())
                 if probe_head is not None:  # R^2 of the linear probe, before its update on this batch
@@ -569,7 +633,7 @@ def main():
                 with torch.no_grad():  # 20 validation batches
                     vals, val_it = [], iter(val_dl)
                     for i, vb in enumerate(val_it):
-                        vp, vs, vflat, vrows, virows, vptgt = forward(vb)
+                        vp, vs, vflat, vrows, virows, vptgt, _ = forward(vb)
                         vals.append((float(vp), float(vs), float(score_fn(vrows)) / S0, effective_rank(vflat))
                                     + ((float(idm_loss(virows, detach=True)),) if idm_head is not None else ())
                                     + ((float(probe_err(vflat, vptgt)[1].mean()),) if probe_head is not None else ()))
@@ -585,7 +649,7 @@ def main():
                 print(f"[{cfg.run_name}] VAL " + " ".join(f"{k}={x:.4g}" if isinstance(x, float) else f"{k}={x}" for k, x in val.items()), flush=True)
                 log.append(val)
                 save_pretrained(model, run_name=cfg.run_name, config=cfg.model, filename=f"weights_step{step}.pt")
-                json.dump(dict(S0=S0, S0_boot=S0_boot, warm_steps=warm_steps, log=log), open(out_dir / "train_log.json", "w"))
+                json.dump(dict(S0=S0, S0_boot=S0_boot, S0_px=S0_px, warm_steps=warm_steps, log=log), open(out_dir / "train_log.json", "w"))
                 model.train()
             t_last = time.perf_counter()  # logging, validation and checkpointing are not counted as the next step's wait
             if step >= T:

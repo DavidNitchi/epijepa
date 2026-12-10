@@ -48,6 +48,8 @@ loss:
                        #   latent_delta random MLP features of (z_t,a_t) -> z_{t+1}-z_t
                        #   latent_skip  random MLP features of (z_t,a_t) -> z_{t+1}-z_{t-1}  (static content cancels)
                        #   latent_act   action-centred features of (z_t,a_t) -> z_{t+1}-z_t  (only what the action changes; use heldout=true)
+                       #   pixel_act    action-centred features of (z_t,a_t) -> R(x_{t+1})-R(x_t), the CNN reservoir's frame
+                       #                change: a fixed target, so the score can create the controlled object (use heldout=true)
     detach_inputs: false   # latent targets only: true = no gradient through the (z_t, a_t) features
     latent_depth: 1    # latent targets only: hidden layers in the random MLP reservoir (1 = in -> 512 -> out)
     boot: 0.0          # latent_act only: weight of an added plain latent score, S_latent / S0_latent, which keeps the
@@ -61,8 +63,9 @@ loss:
                        # epi score, then the epi score takes over (hard switch)
     reg: idm           # idm    weight * MSE(head(z_t, z_{t+1}), a_t)   (inverse dynamics, loss.idm's head)
                        # sigreg weight * SIGReg(z)                       (LeWM's regulariser)
+                       # pixel_act  - weight * S_pixel_act / S0_px       (the target=pixel_act score, its own S0)
     frac: 0.0          # fraction of max_steps in the warm-up (0 = off, every run as before)
-    weight: 0.0        # 0 = the default for reg: idm 1.0, sigreg 0.09 (LeWM's)
+    weight: 0.0        # 0 = the default for reg: idm 1.0, sigreg 0.09 (LeWM's), pixel_act 1.0
   idm:                 # the inverse-dynamics head: trained with gradient into the model in an idm warm-up, otherwise on
                        # detached latents as a probe (logged as idm) whenever a warm-up or `probe` is on
     hidden: 512        # hidden width of the head's MLP
