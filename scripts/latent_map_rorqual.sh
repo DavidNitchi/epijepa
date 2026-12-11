@@ -19,8 +19,13 @@
 # SET=noise (default): one row for the models trained on clean frames, one for the models trained (and here shown)
 # with the scattered-noise distractor, one column per regulariser, seed 3072:
 #   SIGReg | Frame score (lambda 0.03) | Latent score (lambda 0.1) | Latent score, held-out (lambda 0.1)
+#   | Action-centred, held-out (tw_latent_act_s<seed>_w<ACT_W>_ho clean, _w<ACT_W_NOISE>_ho_noise<NOISE> with noise)
 #   sbatch --export=ALL,SEED=2 scripts/latent_map_rorqual.sh                 # another seed
 #   sbatch --export=ALL,NOISE=28 scripts/latent_map_rorqual.sh               # the corner-patch runs instead
+#   sbatch --export=ALL,NOISE=rect2 scripts/latent_map_rorqual.sh            # same layout, the rectangle runs
+# latent_act runs (both sets): if the lambda asked for was not trained, the run at the lambda that was is used
+# (a NOTE in the log names it; several: the first, set ACT_W / ACT_W_NOISE / ACT_W_RECT to choose). ACT_TAG picks
+# a variant, e.g. ACT_TAG=_idm0.1 for the runs with the IDM warm-up.
 #
 # SET=act: the action-centred score (latent_act, held-out) against the others, with CF-JEPA's sliding rectangles
 # (RECT, default rect2; worldmodel/distractor.py, EdgeRects). Three rows:
@@ -68,8 +73,22 @@ NOISE="${NOISE:-s12}"
 RECT="${RECT:-rect2}"
 ACT_W="${ACT_W:-0.3}"              # lambda of the clean latent_act run
 ACT_W_RECT="${ACT_W_RECT:-1}"      # lambda of the latent_act run trained with the rectangles
+ACT_W_NOISE="${ACT_W_NOISE:-1}"    # lambda of the latent_act run trained with the noise (SET=noise)
+ACT_TAG="${ACT_TAG:-}"             # extra tags of the latent_act runs, e.g. _idm0.1 (the IDM warm-up runs)
 N="${N:-3000}"
 CK="$STABLEWM_HOME/checkpoints"
+
+# The held-out latent_act run trained with lambda $1 and distractor tag $2 (empty or _noise<spec>). If it was not
+# trained, the run with those tags at another lambda instead (the first, with a NOTE listing them all), so a
+# latent_act run on any distractor is picked up whatever its lambda. Nothing at all: the panel stays empty.
+act_run() {
+    local want="tw_latent_act_s${SEED}_w$1_ho$2$ACT_TAG" found=() d
+    if [ -d "$CK/$want" ]; then echo "$want"; return; fi
+    for d in "$CK"/tw_latent_act_s"${SEED}"_w*_ho"$2$ACT_TAG"; do [ -d "$d" ] && found+=("$(basename "$d")"); done
+    if [ ${#found[@]} -eq 0 ]; then echo "$want"; return; fi
+    echo "NOTE: no $want; using ${found[0]} (trained: ${found[*]}; choose with ACT_W / ACT_W_NOISE / ACT_W_RECT)" >&2
+    echo "${found[0]}"
+}
 
 if [ -n "${RUNS:-}" ]; then
     IFS=';' read -r -a SPECS <<< "$RUNS"
@@ -87,20 +106,22 @@ else
                 "Trained on clean frames/Frame score=tw_frame_s$SEED"
                 "Trained on clean frames/Latent score=tw_latent_s${SEED}_w0.1"
                 "Trained on clean frames/Latent score, held-out=tw_latent_s${SEED}_w0.1_ho"
+                "Trained on clean frames/Action-centred, held-out=$(act_run "$ACT_W" "")"
                 "Trained with noise/SIGReg=tw_sigreg_s${SEED}_noise$NOISE@$NOISE"
                 "Trained with noise/Frame score=tw_frame_s${SEED}_noise$NOISE@$NOISE"
                 "Trained with noise/Latent score=tw_latent_s${SEED}_w0.1_noise$NOISE@$NOISE"
                 "Trained with noise/Latent score, held-out=tw_latent_s${SEED}_w0.1_ho_noise$NOISE@$NOISE"
+                "Trained with noise/Action-centred, held-out=$(act_run "$ACT_W_NOISE" "_noise$NOISE")@$NOISE"
             )
             TAG=""; [ "$SEED" = 3072 ] || TAG="_s$SEED"; [ "$NOISE" = s12 ] || TAG="${TAG}_noise$NOISE"
             OUT="${OUT:-$REPO_DIR/results/latent_map$TAG}" ;;
         act)
             ACT="Action-centred, held-out"    # its lambda can differ between rows: it is in the checkpoint name
             CLEAN=("SIGReg=$SIG" "Frame score=tw_frame_s$SEED" "Latent score=tw_latent_s${SEED}_w0.1"
-                   "Latent score, held-out=tw_latent_s${SEED}_w0.1_ho" "$ACT=tw_latent_act_s${SEED}_w${ACT_W}_ho")
+                   "Latent score, held-out=tw_latent_s${SEED}_w0.1_ho" "$ACT=$(act_run "$ACT_W" "")")
             RECTS=("SIGReg=tw_sigreg_s${SEED}_noise$RECT" "Frame score=tw_frame_s${SEED}_noise$RECT"
                    "Latent score=tw_latent_s${SEED}_w0.1_noise$RECT" "Latent score, held-out=tw_latent_s${SEED}_w0.1_ho_noise$RECT"
-                   "$ACT=tw_latent_act_s${SEED}_w${ACT_W_RECT}_ho_noise$RECT")
+                   "$ACT=$(act_run "$ACT_W_RECT" "_noise$RECT")")
             SPECS=()
             for c in "${CLEAN[@]}"; do SPECS+=("Trained on clean frames/$c"); done
             for c in "${CLEAN[@]}"; do SPECS+=("Trained clean, shown rectangles/$c@$RECT"); done
