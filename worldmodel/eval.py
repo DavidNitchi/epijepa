@@ -2,6 +2,7 @@ import os
 
 os.environ.setdefault("MUJOCO_GL", "egl")  # [EpiWM addition] egl unless the caller chose another backend (e.g. osmesa)
 
+import json
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
 
 from distractor import EdgeRects, EpisodeWood, NoisePatch, is_rect, is_wood, rect_env  # [EpiWM addition]
+from eval_starts import chunk as chunk_rows, displacement, sample_starts  # [EpiWM addition]
 
 
 class CheckedWorld(swm.World):
@@ -124,17 +126,6 @@ def img_transform(cfg):
     return transform
 
 
-def get_episodes_length(dataset, episodes):
-    col_name = "episode_idx" if "episode_idx" in dataset.column_names else "ep_idx"
-
-    episode_idx = dataset.get_col_data(col_name)
-    step_idx = dataset.get_col_data("step_idx")
-    lengths = []
-    for ep_id in episodes:
-        lengths.append(np.max(step_idx[episode_idx == ep_id]) + 1)
-    return np.array(lengths)
-
-
 def get_dataset(cfg, dataset_name):
     dataset_path = Path(cfg.cache_dir or swm.data.utils.get_cache_dir())
     dataset = swm.data.HDF5Dataset(
@@ -173,8 +164,6 @@ def run(cfg: DictConfig):
 
     dataset = get_dataset(cfg, cfg.eval.dataset_name)
     stats_dataset = dataset  # get_dataset(cfg, cfg.dataset.stats)
-    col_name = "episode_idx" if "episode_idx" in dataset.column_names else "ep_idx"
-    ep_indices, _ = np.unique(stats_dataset.get_col_data(col_name), return_index=True)
 
     process = {}
     for col in cfg.dataset.keys_to_cache:
@@ -221,45 +210,24 @@ def run(cfg: DictConfig):
         else Path(swm.data.utils.get_cache_dir(), "random")  # [EpiWM addition] was the code directory (videos included)
     )
 
-    # sample the episodes and the starting indices
-    episode_len = get_episodes_length(dataset, ep_indices)
-    max_start_idx = episode_len - cfg.eval.goal_offset_steps - 1
-    max_start_idx_dict = {ep_id: max_start_idx[i] for i, ep_id in enumerate(ep_indices)}
-    # Map each dataset row’s episode_idx to its max_start_idx
+    # sample the episodes and the starting indices: rows whose goal (goal_offset_steps later) stays in the episode,
+    # drawn with seed cfg.seed and sorted. [EpiWM addition] The sampler lives in eval_starts.py (same arithmetic) so
+    # the analysis scripts can rebuild a start set offline from the dataset columns.
+    # Optional eval.nontrivial=true: drop the starts whose goal is already met. With the goal only 25 steps ahead,
+    # in many windows no object moves (the arm is on its way), the simulator's success test passes at step 0 and
+    # even a random policy "succeeds": about half the time on Cube and Scene. eval.goal_predicates restates that
+    # test on dataset columns: a start is trivial when every listed column changes by at most `tol` (Euclidean
+    # norm) between the start row and the goal row.
     col_name = "episode_idx" if "episode_idx" in dataset.column_names else "ep_idx"
-    max_start_per_row = np.array(
-        [max_start_idx_dict[ep_id] for ep_id in dataset.get_col_data(col_name)]
-    )
-
-    # remove all the lines of dataset for which dataset['step_idx'] > max_start_per_row
-    valid_mask = dataset.get_col_data("step_idx") <= max_start_per_row
-    # [EpiWM addition] optional eval.nontrivial=true: drop the starts whose goal is already met. With the goal only
-    # 25 steps ahead, in many windows no object moves (the arm is on its way), the simulator's success test passes
-    # at step 0 and even a random policy "succeeds": about half the time on Cube and Scene. eval.goal_predicates
-    # restates that test on dataset columns: a start is trivial when every listed column changes by at most `tol`
-    # (Euclidean norm) between the start row and the goal row.
+    predicates = None
     if cfg.eval.get("nontrivial"):
-        off = cfg.eval.goal_offset_steps
-        met = np.ones(len(valid_mask), dtype=bool)
-        for pred in cfg.eval.goal_predicates:
-            col = np.asarray(dataset.get_col_data(pred.key), dtype=np.float64).reshape(len(valid_mask), -1)
-            change = np.full(len(col), np.inf)
-            change[:-off] = np.linalg.norm(col[off:] - col[:-off], axis=1)
-            met &= change <= pred.tol
-        print(f"nontrivial: {int((valid_mask & met).sum())} of {int(valid_mask.sum())} starts already meet their goal; dropped")
-        valid_mask &= ~met
-    valid_indices = np.nonzero(valid_mask)[0]
-    print(valid_mask.sum(), "valid starting points found for evaluation.")
-
-    g = np.random.default_rng(cfg.seed)
-    random_episode_indices = g.choice(
-        len(valid_indices) - 1, size=cfg.eval.num_eval, replace=False
+        predicates = [(dataset.get_col_data(p.key), p.tol) for p in cfg.eval.goal_predicates]
+    random_episode_indices = sample_starts(
+        dataset.get_col_data(col_name), dataset.get_col_data("step_idx"), cfg.eval.num_eval, cfg.seed,
+        cfg.eval.goal_offset_steps, predicates, verbose=True,
     )
-
-    # sort increasingly to avoid issues with HDF5Dataset indexing
-    random_episode_indices = np.sort(valid_indices[random_episode_indices])
     if chunk:  # [EpiWM addition]
-        random_episode_indices = np.array_split(random_episode_indices, cn)[ci]
+        random_episode_indices = chunk_rows(random_episode_indices, ci, cn)
 
     print(random_episode_indices)
 
@@ -300,6 +268,25 @@ def run(cfg: DictConfig):
         f.write("==== RESULTS ====\n")
         f.write(f"metrics: {metrics}\n")
         f.write(f"evaluation_time: {end_time - start_time} seconds\n")
+
+    # [EpiWM addition] one line per start next to the results file (<results>.starts.jsonl): which start, whether it
+    # succeeded, and how far each eval.goal_predicates column (and the effector) moves between the start and the
+    # goal row, so success can be split afterwards by what the goal asked for (analysis/cube_probe.py).
+    rows = np.asarray(random_episode_indices)
+    off = cfg.eval.goal_offset_steps
+    keys = [p.key for p in cfg.eval.get("goal_predicates") or []]
+    keys += [k for k in ("proprio_effector_pos",) if k in dataset.column_names and k not in keys]
+    moved = {k: displacement(dataset.get_col_data(k), off)[rows] for k in keys}
+    call = dict(policy=str(cfg.policy), seed=int(cfg.seed), num_eval=int(cfg.eval.num_eval),
+                nontrivial=bool(cfg.eval.get("nontrivial")), eval_chunk=str(chunk or ""),
+                distractor=str(cfg.get("distractor") or ""), goal_offset=int(off), time=time.strftime("%Y-%m-%dT%H:%M:%S"))
+    successes = np.asarray(metrics["episode_successes"]).reshape(-1)
+    assert len(successes) == len(rows), f"{len(successes)} successes for {len(rows)} starts"
+    with results_path.with_suffix(".starts.jsonl").open("a") as f:
+        for i, r in enumerate(rows):
+            f.write(json.dumps(dict(call, row=int(r), ep=int(np.asarray(eval_episodes).reshape(-1)[i]),
+                                    step=int(np.asarray(eval_start_idx).reshape(-1)[i]), success=bool(successes[i]),
+                                    **{f"moved_{k}": float(v[i]) for k, v in moved.items()})) + "\n")
 
 
 if __name__ == "__main__":
