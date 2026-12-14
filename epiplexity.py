@@ -14,6 +14,7 @@ from torch.nn import functional as F
 
 RIDGE = 3.0  # readout regularisation
 ETA = 30.0   # saturation inside the log-det
+CENTRE_RIDGE = 0.01  # state_centred's conditional-mean ridge: a shrunken fit leaves part of E[. | z] (leakage)
 
 
 class ChannelNorm(nn.Module):
@@ -156,6 +157,79 @@ def action_centred(reservoir, z, a):
                 own = reservoir(zz, aa)
             out.append(own - mean)
         return torch.cat(out)
+
+
+class StateReservoir(nn.Module):
+    """Frozen random MLP on z_t alone: chi(z) = out(elu(fz(z))), the regressors of `state_centred`'s conditional mean.
+    Draw it from a different seed than the LatentReservoir it is paired with."""
+
+    def __init__(self, z_dim, width, seed, hidden=512):
+        super().__init__()
+        with torch.random.fork_rng():
+            torch.manual_seed(seed)
+            self.fz, self.out = nn.Linear(z_dim, hidden), nn.Linear(hidden, width)
+        self.requires_grad_(False)
+
+    def forward(self, z):
+        return self.out(F.elu(self.fz(z)))
+
+
+def _ridge_residual(x_fit, y_fit, x_eval, y_eval, lam):
+    """y_eval minus its ridge prediction from x_eval, the ridge (and the centring and scaling of x) fitted on
+    (x_fit, y_fit). x is standardised as in `ridge_map` (unit sd / sqrt(width)), with the fit rows' statistics."""
+    mu, sd = x_fit.mean(0), x_fit.std(0, unbiased=False).clamp_min(1e-6) * math.sqrt(x_fit.shape[1])
+    xf, xe, ym = (x_fit - mu) / sd, (x_eval - mu) / sd, y_fit.mean(0)
+    aug = torch.cat([xf, math.sqrt(lam) * torch.eye(xf.shape[1], dtype=xf.dtype, device=xf.device)])
+    q, r = torch.linalg.qr(aug, mode="reduced")
+    coef = torch.linalg.solve_triangular(r, q[: xf.shape[0]].T @ (y_fit - ym), upper=True)
+    return y_eval - ym - xe @ coef
+
+
+def state_centred(reservoir, chi, z, a, lam=CENTRE_RIDGE, folds=1, centre_actions=True):
+    """Features of (z_t, a_t) with their conditional mean given z_t removed:
+
+        h_c(z_i, a_i) = h(z_i, a_i) - E[h(z, a) | z = z_i],   E[. | z] estimated by a ridge of h on chi(z)
+
+    centre_actions=True (the default, and the one to use) regresses the ACTION-CENTRED features instead:
+    h_c = g - E[g | z] with g = `action_centred` features. Since g = h - m(z), with m(z) the mean over the batch's
+    actions (a function of z), this is the same h - E[h | z], but the ridge only has to estimate E[g | z], the small part
+    of the features the policy makes predictable from z (zero under randomised actions). Regressing the raw h does not
+    work: h varies mostly with z, a ridge leaves a shrunken copy of that z-part in the residual, and heldout_score's
+    per-feature standardisation scales it back up, so the score reads -z_t in the target and pays for noise and
+    for everything else in the latent (analysis/centering_sim.py, arm `cond_raw`).
+
+    `action_centred` subtracts the mean over the batch's actions, i.e. over the MARGINAL action distribution: the right
+    baseline only if actions are independent of the state. Under a state-dependent policy part of a_t is a function of
+    the state, so that centring leaves a function of z_t in the features, which then pays for any content the policy
+    correlates with (a predictable distractor the agent reacts to). Here the baseline is what the state predicts of the
+    features, so E[h_c | z] = 0 by construction: for any policy, h_c has zero covariance with every function of z_t
+    (static content, self-moving content) and with noise independent of (z_t, a_t); only what the action tells about
+    z_{t+1} beyond z_t is paid. Under randomised actions it equals `action_centred` in expectation.
+
+    Fitted per half of the batch (as `action_centred`), so `heldout_score`'s two readouts share nothing. The ridge
+    is scaled like `heldout_score`'s (lam * fit rows / batch rows) and must be small: whatever of E[g | z] the fit
+    shrinks away stays in h_c and is paid for (centering_sim's ablation: at lam = 3 about 40% of the old centring's
+    distractor credit survives, at 0.003 none, at no visible cost to the action's signal). folds > 1 returns out-of-fold residuals within
+    each half (contiguous blocks of rows: whole windows when the folds divide the windows evenly): an in-sample fit of
+    a wide chi also explains part of the action's own signal, out-of-fold it cannot.
+    """
+    with torch.autocast(z.device.type, enabled=False):
+        z, a = z.float(), a.float()
+        h = (action_centred(reservoir, z, a) if centre_actions else reservoir(z, a)).double()
+        c = chi(z).double()
+        n, out = z.shape[0], []
+        for lo, hi in ((0, n // 2), (n // 2, n)):
+            hh, cc = h[lo:hi], c[lo:hi]
+            k = hi - lo
+            if folds <= 1:
+                out.append(_ridge_residual(cc, hh, cc, hh, lam * k / n))
+                continue
+            edges = [k * f // folds for f in range(folds + 1)]
+            for f0, f1 in zip(edges[:-1], edges[1:]):
+                keep = torch.ones(k, dtype=torch.bool, device=z.device)
+                keep[f0:f1] = False
+                out.append(_ridge_residual(cc[keep], hh[keep], cc[f0:f1], hh[f0:f1], lam * int(keep.sum()) / n))
+        return torch.cat(out).float()
 
 
 def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False, centre_actions=False):

@@ -198,6 +198,25 @@ hc, n = action_centred(lat10, zt, at), len(zt) // 2
 i = 5; allpairs = lat10(zt[i:i + 1].expand(n, -1), at[:n])
 assert torch.allclose(hc[i], lat10(zt[i:i + 1], at[i:i + 1])[0] - allpairs.mean(0), atol=1e-5)
 print(f"action-centred score ok (in-sample it would pay {s_in:.0f} bits for noise)")
+# state-centred features (epiplexity.state_centred, the policy-robust centring; analysis/centering_sim.py): with a
+# near-zero ridge each half's residual is orthogonal to the centred chi(z) features, and under the random actions of
+# `synthetic` the score is what action_centred gives (the two centrings agree when actions ignore the state)
+from epiplexity import StateReservoir, state_centred  # noqa: E402
+chi = StateReservoir(192, 64, 5000).eval()
+with torch.no_grad():
+    hs = state_centred(lat10, chi, zt, at, lam=1e-8).double()
+    for lo, hi in ((0, n), (n, 2 * n)):
+        c = chi(zt[lo:hi]).double()
+        c = c - c.mean(0)
+        assert (c.T @ hs[lo:hi]).abs().max() < 1e-5 * c.norm() * hs[lo:hi].norm()
+    s_state = []
+    for seed in range(4):
+        z_sc, a_sc = synthetic("state", seed)
+        zs, as_, ys = train.reg_rows(z_sc, None, a_sc, "latent_act")
+        s_state.append(float(heldout_score(ys, state_centred(lat10, chi, zs, as_))))
+    s_state = sum(s_state) / len(s_state)
+assert abs(s_state - act["state"]) < 0.15 * act["state"], (s_state, act["state"])
+print(f"state-centred score ok: {s_state:.2f} vs action-centred {act['state']:.2f} under random actions")
 # pixel_act on a fixed target in which an action-driven state AND an action-independent mover both move (the frame
 # change as the CNN sees it). The mover alone earns ~0 (centring); a latent blind to the state still earns the
 # action's state-averaged effect (l0 > 0, what lets the score pull the state in); a latent with the state earns more.
