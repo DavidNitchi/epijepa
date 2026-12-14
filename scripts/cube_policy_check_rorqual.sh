@@ -4,7 +4,8 @@
 #SBATCH --account=rrg-bengioy-ad   # <-- EDIT: your DRAC allocation (rrg-.../def-...)
 #SBATCH --cpus-per-task=8          # CPU only: closed-form ridge fits on the dataset's state columns, no frames, no model
 #SBATCH --mem=32G
-#SBATCH --time=0:30:00
+#SBATCH --time=1:00:00            # expected: minutes (12 fits of ~1 s, plus reading ~8 columns whole);
+                                   # the log times every read and fit: lower this once one confirms it
 #SBATCH -o outs/%x-%j.out          # relative to the submit dir; `mkdir -p outs` first
 
 # How much of the expert's action is a function of the state in cube_single_expert (worldmodel/analysis/
@@ -14,7 +15,7 @@
 # state with velocities, and with the previous action block. A property of the data, not of a model: run it once.
 #
 #   sbatch scripts/cube_policy_check_rorqual.sh
-# Knobs: H5, N (150000 frames), WIDTH (1024 random features), OUT_NAME (cube_policy), DRY_RUN=1.
+# Knobs: H5, N (60000 frames), WIDTH (512 random features), OUT_NAME (cube_policy), DRY_RUN=1.
 #
 # Output: <repo>/results/<OUT_NAME>.json, and the table in the job log.
 
@@ -30,7 +31,7 @@ CPUS="${SLURM_CPUS_PER_TASK:-$(nproc)}"
 export OMP_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CPUS"
 
 cd "$REPO_DIR/worldmodel"
-cmd=(python analysis/cube_policy_check.py --n "${N:-150000}" --width "${WIDTH:-1024}"
+cmd=(python analysis/cube_policy_check.py --n "${N:-60000}" --width "${WIDTH:-512}"
      --out "$REPO_DIR/results/${OUT_NAME:-cube_policy}.json" ${H5:+--h5 "$H5"})
 echo "+ ${cmd[*]}"
 if [ "${DRY_RUN:-0}" != 1 ]; then "${cmd[@]}"; fi

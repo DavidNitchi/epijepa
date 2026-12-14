@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import h5py
@@ -76,18 +77,39 @@ def yaw_from_quat(q):
     return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
-def load(h5, n_windows, seed):
+def layout(ds):
+    """A dataset's on-disk layout, for the log: chunk shape and compression filter."""
+    return f"chunks={ds.chunks}, compression={ds.compression or (list(ds._filters) or ['none'])[0]}"
+
+
+def load(h5, n_windows, seed, lag_windows):
     """Eval-like windows (start, +5, ..., +25 within one episode, starts from eval.py's valid set) and their frames.
 
     Returns cols (full ep / step / cube / effector columns, for rebuilding eval start sets), and d: the frames'
     pixels, episode, state parts, velocities, and win [M, 6] (frame index of every window's frames; the last is
-    its goal)."""
-    with h5py.File(h5, "r") as f:
+    its goal). d["fine"] holds the extra frames at start + 1, 2, 3 of `lag_windows` of the windows (a seeded subset).
+
+    Reads are shaped for a large compressed file on a shared file system: the small state columns are read whole,
+    once, and indexed in memory, and the pixels one frame at a time through a chunk cache, window by window, so each
+    compressed chunk is decompressed once. A list or strided selection (f["pixels"][rows]) is ~20x slower on
+    chunks of many compressed frames: measured 30 ms for a window's 6 frames against 1.3 ms frame by frame."""
+    t0 = time.time()
+    # a chunk cache that holds a few decompressed chunks (the released files pack 100 frames, ~15 MB, per chunk; HDF5's
+    # default cache is 1 MB): the starts are sorted, so windows that share a chunk are read one after the other
+    with h5py.File(h5, "r", rdcc_nbytes=256 * 1024 ** 2, rdcc_nslots=100003) as f:
         print("columns: " + ", ".join(f"{k}{tuple(f[k].shape[1:])}" for k in sorted(f.keys()) if isinstance(f[k], h5py.Dataset)), flush=True)
+        print(f"pixels: {layout(f['pixels'])}", flush=True)
         ep_key = next(c for c in ("ep_idx", "episode_idx") if c in f)
         n = len(f[ep_key])
-        cols = dict(ep=f[ep_key][:].reshape(-1), step=f["step_idx"][:].reshape(-1).astype(np.int64),
-                    cube=f[CUBE][:].reshape(n, -1)[:, :3].astype(np.float64), eff=f[EFF][:].reshape(n, -1)[:, :3].astype(np.float64))
+
+        def full(key):
+            t = time.time()
+            v = f[key][:].reshape(n, -1)
+            print(f"  read {key} {v.shape} ({layout(f[key])}) in {time.time() - t:.1f}s", flush=True)
+            return v
+
+        cols = dict(ep=full(ep_key).reshape(-1), step=full("step_idx").reshape(-1).astype(np.int64),
+                    cube=full(CUBE)[:, :3].astype(np.float64), eff=full(EFF)[:, :3].astype(np.float64))
         ep, step = cols["ep"], cols["step"]
         starts = np.sort(np.random.default_rng(seed).choice(np.nonzero(valid_starts(ep, step, GOAL_OFFSET))[0], n_windows, replace=False))
         offs = np.arange(0, GOAL_OFFSET + 1, STRIDE)
@@ -95,39 +117,58 @@ def load(h5, n_windows, seed):
         assert (ep[win] == ep[starts][:, None]).all() and (step[win] == step[starts][:, None] + offs).all(), \
             "rows of an episode are not consecutive steps"
         rows, inv = np.unique(win, return_inverse=True)
-        # extra frames at start + 1, 2, 3 env steps: the short lags of the distance-versus-lag curve (kept apart, so
-        # every other metric sees the same frames as before)
-        fine = starts[:, None] + np.asarray(FINE)
+        # extra frames at start + 1, 2, 3 env steps of a subset of the windows: the short lags of the distance-versus-
+        # lag curve (kept apart, so every other metric sees the same frames whatever the subset)
+        lagw = np.arange(len(starts)) if lag_windows >= len(starts) else \
+            np.sort(np.random.default_rng([seed, 23]).choice(len(starts), lag_windows, replace=False))
+        fine = starts[lagw][:, None] + np.asarray(FINE)
         frows, finv = np.unique(fine, return_inverse=True)
         # velocities by finite differences: from the previous row, or to the next one on an episode's first row
         nb = np.where(step[rows] > 0, rows - 1, rows + 1)
         sgn = np.where(step[rows] > 0, 1.0, -1.0)[:, None]
-        need = np.unique(np.concatenate([rows, nb, frows]))
-        at = lambda r: np.searchsorted(need, r)
-
-        def col(key):
-            return f[key][need].reshape(len(need), -1).astype(np.float64)
 
         if YAW in f:
-            yaw = col(YAW)[:, 0]
+            yaw = full(YAW)[:, 0].astype(np.float64)
         else:
             print(f"NOTE: no {YAW}; the cube's yaw comes from privileged_block_0_quat (w, x, y, z)")
-            yaw = yaw_from_quat(col("privileged_block_0_quat")[:, :4])
+            yaw = yaw_from_quat(full("privileged_block_0_quat")[:, :4].astype(np.float64))
+        qpos = full("qpos") if "qpos" in f else None
         if "proprio_joint_pos" in f:
-            joints = col("proprio_joint_pos")
+            joints = full("proprio_joint_pos").astype(np.float64)
         else:
             print("NOTE: no proprio_joint_pos; the arm joints are qpos[:, :6] (UR5e first in OGBench's qpos)")
-            joints = col("qpos")[:, :6]
-        if "qpos" in f:  # the cube's free joint should be the last 7 entries of qpos: a check of that layout
-            gap = np.abs(col("qpos")[:, -7:-4] - col(CUBE)[:, :3]).max()
+            joints = qpos[:, :6].astype(np.float64)
+        if qpos is not None:  # the cube's free joint should be the last 7 entries of qpos: a check of that layout
+            gap = np.abs(qpos[rows, -7:-4] - cols["cube"][rows]).max()
             print(f"qpos layout check: max |qpos[-7:-4] - {CUBE}| = {gap:.2e}" + ("" if gap < 1e-4 else "  (not the cube's free joint)"))
-        parts = dict(cube=col(CUBE)[:, :3], yaw4=np.c_[np.sin(4 * yaw), np.cos(4 * yaw)], eff=col(EFF)[:, :3],
-                     grip=col(GRIP)[:, :1], joints=np.c_[np.sin(joints), np.cos(joints)])
-        vel = {k: sgn * (v[at(rows)] - v[at(nb)]) for k, v in parts.items()}
-        d = dict(pixels=f["pixels"][rows], ep=ep[rows], win=inv.reshape(win.shape), starts=starts,
-                 **{k: v[at(rows)] for k, v in parts.items()}, vel=np.concatenate([vel[k] for k in parts], 1))
-        d["fine"] = dict(pixels=f["pixels"][frows], idx=finv.reshape(fine.shape), **{k: v[at(frows)] for k, v in parts.items()})
+            del qpos
+        parts = dict(cube=cols["cube"], yaw4=np.c_[np.sin(4 * yaw), np.cos(4 * yaw)], eff=cols["eff"],
+                     grip=full(GRIP)[:, :1].astype(np.float64), joints=np.c_[np.sin(joints), np.cos(joints)])
+        del yaw, joints
+        vel = {k: sgn * (v[rows] - v[nb]) for k, v in parts.items()}
+
+        # pixels: one read per window (its frames and, if it has them, its extra frames), placed by row
+        t = time.time()
+        px = f["pixels"]
+        pixels = np.empty((len(rows), *px.shape[1:]), px.dtype)
+        fpix = np.empty((len(frows), *px.shape[1:]), px.dtype)
+        sub = np.full(len(starts), -1)
+        sub[lagw] = np.arange(len(lagw))
+        for i, s in enumerate(starts):
+            mine = s + offs
+            extra = fine[sub[i]] if sub[i] >= 0 else np.empty(0, np.int64)
+            idx = np.unique(np.concatenate([mine, extra]))
+            block = np.stack([px[j] for j in idx])  # single-frame reads: with the chunk cache each chunk is
+            # decompressed once, where a list or strided selection on a compressed multi-frame chunk costs ~20x more
+            pixels[np.searchsorted(rows, mine)] = block[np.searchsorted(idx, mine)]
+            if len(extra):
+                fpix[np.searchsorted(frows, extra)] = block[np.searchsorted(idx, extra)]
+        print(f"  read {len(rows) + len(frows)} frames ({len(starts)} windows) in {time.time() - t:.1f}s", flush=True)
+        d = dict(pixels=pixels, ep=ep[rows], win=inv.reshape(win.shape), starts=starts,
+                 **{k: v[rows] for k, v in parts.items()}, vel=np.concatenate([vel[k] for k in parts], 1))
+        d["fine"] = dict(pixels=fpix, idx=finv.reshape(fine.shape), win=lagw, **{k: v[frows] for k, v in parts.items()})
     d["trivial"] = np.linalg.norm(d["cube"][d["win"][:, -1]] - d["cube"][d["win"][:, 0]], axis=1) <= RADIUS
+    print(f"loaded {len(rows)} window frames + {len(frows)} lag frames in {time.time() - t0:.1f}s", flush=True)
     return cols, d
 
 
@@ -244,7 +285,7 @@ def lag_curve(r, rf, d):
     variance (each direction counts the same, as for a per-coordinate normalised score). `D5/D25` is the share of the
     25-step distance already covered after one planner step: for a smooth code on a straight path ~ (5/25)^2 = 0.04,
     for a random walk ~ 0.2, for a code that has saturated within one step ~ 1."""
-    w, fi = d["win"], d["fine"]["idx"]
+    w, fi, fw = d["win"], d["fine"]["idx"], d["fine"]["win"]
     out = {}
     for tag, scale in (("", False), ("std ", True)):
         a, b = r, rf
@@ -253,7 +294,7 @@ def lag_curve(r, rf, d):
             a, b = (r - mu) / sd, (rf - mu) / sd
         rand = 2 * float(((a - a.mean(0)) ** 2).sum(1).mean())
         for j, k in enumerate(FINE):
-            out[f"{tag}D{k}"] = float(((b[fi[:, j]] - a[w[:, 0]]) ** 2).sum(1).mean()) / rand
+            out[f"{tag}D{k}"] = float(((b[fi[:, j]] - a[w[fw, 0]]) ** 2).sum(1).mean()) / rand
         for m in range(1, w.shape[1]):  # every pair of window frames m planner steps apart
             i0, i1 = w[:, :-m].reshape(-1), w[:, m:].reshape(-1)
             out[f"{tag}D{m * STRIDE}"] = float(((a[i1] - a[i0]) ** 2).sum(1).mean()) / rand
@@ -534,6 +575,8 @@ def main():
     ap.add_argument("--windows", type=int, default=500, help="eval-like windows of 6 frames (start, +5, ..., +25)")
     ap.add_argument("--goals", type=int, default=50, help="goal frames for the goal-distance correlations")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--lag-windows", type=int, default=200,
+                    help="windows that get extra frames at start + 1, 2, 3 for the lag curve's short lags (D1-D3)")
     ap.add_argument("--batch", type=int, default=250)
     ap.add_argument("--mlp-probe", action="store_true", help="also read the state out of z with a 2-layer MLP")
     ap.add_argument("--eval-logs", nargs="*", default=None,
@@ -550,7 +593,12 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    cols, d = load(h5, a.windows, a.seed)
+    t0 = time.time()
+
+    def tick(msg):
+        print(f"  [{time.time() - t0:7.1f}s] {msg}", flush=True)
+
+    cols, d = load(h5, a.windows, a.seed, a.lag_windows)
     n = len(d["pixels"])
     order = split_order(d["ep"], a.seed)
     goals = np.random.default_rng(a.seed + 1).choice(d["win"][~d["trivial"], -1], min(a.goals, int((~d["trivial"]).sum())), replace=False)
@@ -591,6 +639,7 @@ def main():
     report("(true state)", "", dict(lag=lag_curve((s - mu) / sd, (sf - mu) / sd, d)))
     px = pixel_features(d["pixels"])
     report("(pixels 32x32)", "", dict(probe=probes(px, d, order, False)[0], lag=lag_curve(px, pixel_features(d["fine"]["pixels"]), d)))
+    tick("references (true state, pixels) done")
 
     import stable_worldmodel as swm
     for s in specs:
@@ -599,13 +648,21 @@ def main():
             print(f"SKIP {s['spec']}: no checkpoint under $STABLEWM_HOME/checkpoints/{s['run']}", flush=True)
             continue
         model = swm.wm.utils.load_pretrained(ckpt).to(device).eval().requires_grad_(False)
+        tick(f"{s['col']}: checkpoint loaded")
+        te = time.time()
         z = encode(model, d["pixels"], None, device, a.batch, a.seed)[0]
         zf = encode(model, d["fine"]["pixels"], None, device, a.batch, a.seed)[0]
+        tick(f"{s['col']}: encoded {len(z) + len(zf)} frames ({(len(z) + len(zf)) / (time.time() - te):.0f} frames/s)")
         del model
         pr, pred = probes(z, d, order, a.mlp_probe)
+        tick(f"{s['col']}: probes" + (" (with MLP)" if a.mlp_probe else ""))
+        var = variance(z, d, order)
+        tick(f"{s['col']}: variance (linear + MLP)")
         g, pts = goal_distance(z, d, goals, keep_pts=10)
-        r = dict(probe=pr, pred=pred, variance=variance(z, d, order), goal=g, pts=pts, window=along_windows(z, d),
+        tick(f"{s['col']}: goal distance")
+        r = dict(probe=pr, pred=pred, variance=var, goal=g, pts=pts, window=along_windows(z, d),
                  spectrum=spectrum(z), lag=lag_curve(z, zf, d))
+        tick(f"{s['col']}: windows, spectrum, lag curve")
         results[s["col"]] = r
         report(s["col"], ckpt, r)
 
@@ -630,7 +687,9 @@ def main():
                 print(f"{label[:20]:20s} {st['policy'][:46]:46s} n={st['n']:<4d} {st['kind']:10s} {st['distractor']:6s} " +
                       "  ".join(f"{k} {v['rate']:.0f}% ({v['k']}/{v['n']})" for k, v in sp.items()) + check, flush=True)
 
-    json.dump(dict(table=table, success=success, windows=len(d["win"]), frames=n, goals=len(goals),
+    if not a.no_success:
+        tick("success split")
+    json.dump(dict(table=table, success=success, lag_windows=len(d["fine"]["win"]), windows=len(d["win"]), frames=n, goals=len(goals),
                    cube_moves_share=float((~d["trivial"]).mean()), h5=h5), open(out / "cube_probe_metrics.json", "w"), indent=1)
     written = ["cube_probe_metrics.json"]
     if results:

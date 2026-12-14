@@ -33,7 +33,7 @@ noisy: the target-driven part is unpredictable from the frame either way, and fo
 independent variation.
 
   python analysis/cube_policy_check.py                       # $STABLEWM_HOME/datasets/ogbench/cube_single_expert.h5
-  python analysis/cube_policy_check.py --h5 /path/cube_single_expert.h5 --n 150000 --out results/cube_policy.json
+  python analysis/cube_policy_check.py --h5 /path/cube_single_expert.h5 --n 60000 --out results/cube_policy.json
 """
 import argparse
 import json
@@ -63,9 +63,14 @@ def load(path):
     with h5py.File(path, "r") as f:
         print(f"{path}: columns " + ", ".join(f"{k}{tuple(f[k].shape[1:])}" for k in sorted(f.keys())
                                               if isinstance(f[k], h5py.Dataset)), flush=True)
-        get = lambda k: f[k][:].reshape(len(f[k]), -1).astype(np.float64)
+        def get(k):  # whole columns: contiguous reads, timed (a slow read here means a busy file system)
+            t = time.time()
+            v = f[k][:].reshape(len(f[k]), -1).astype(np.float64)
+            print(f"  read {k} {v.shape} (chunks={f[k].chunks}) in {time.time() - t:.1f}s", flush=True)
+            return v
+
         ep_key = next(c for c in ("ep_idx", "episode_idx") if c in f)
-        d = dict(ep=f[ep_key][:].reshape(-1).astype(np.int64), act=get("action"), cube=get(CUBE)[:, :3],
+        d = dict(ep=get(ep_key).reshape(-1).astype(np.int64), act=get("action"), cube=get(CUBE)[:, :3],
                  eff=get(EFF)[:, :3], grip=get(GRIP)[:, :1])
         d["yaw"] = get(YAW)[:, 0] if YAW in f else yaw_from_quat(get(QUAT)[:, :4])
         if "proprio_joint_pos" in f:
@@ -86,14 +91,15 @@ def main():
     ap.add_argument("--h5", default=os.path.join(os.environ.get("STABLEWM_HOME", "."), "datasets", "ogbench",
                                                  "cube_single_expert.h5"))
     ap.add_argument("--frameskip", type=int, default=5)
-    ap.add_argument("--n", type=int, default=150000, help="sampled frames t")
-    ap.add_argument("--width", type=int, default=1024, help="random features of the nonlinear observer")
+    ap.add_argument("--n", type=int, default=60000, help="sampled frames t")
+    ap.add_argument("--width", type=int, default=512, help="random features of the nonlinear observer")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="", help="also write the numbers to this json file")
     a = ap.parse_args()
     t0 = time.time()
     K = a.frameskip
     d = load(a.h5)
+    print(f"loaded in {time.time() - t0:.0f}s", flush=True)
     ep, act = d["ep"], d["act"]
     pose = np.concatenate([d["cube"], np.sin(4 * d["yaw"])[:, None], np.cos(4 * d["yaw"])[:, None], d["eff"], d["grip"],
                            np.sin(d["joints"]), np.cos(d["joints"])], 1)
@@ -127,7 +133,7 @@ def main():
     print(f"{n} frames from {len(eps)} episodes (fit {len(tr)} / select {len(va)} / score {len(te)}); "
           f"action {adim}-d, block {K} x {adim} = {K * adim}-d", flush=True)
     print("\nheld-out R^2 of the action block a_t .. a_t+K-1 (1 - R^2: the part that varies independently of the set)")
-    print(f"  {'given':28s} {'linear':>7s} {'nonlin':>7s}   nonlinear by block step    nonlinear by action dim")
+    print(f"  {'':9s}{'given':28s} {'linear':>7s} {'nonlin':>7s}   nonlinear by block step    nonlinear by action dim")
     for name, x in ins.items():
         out = {}
         for kind, width in (("linear", 0), ("nonlinear", a.width)):
@@ -136,7 +142,7 @@ def main():
                              per_dim=r2.reshape(K, adim).mean(0).tolist())
         res["fits"][name] = out
         nl = out["nonlinear"]
-        print(f"  {name:28s} {out['linear']['mean']:7.3f} {nl['mean']:7.3f}   "
+        print(f"  [{time.time() - t0:6.0f}s] {name:28s} {out['linear']['mean']:7.3f} {nl['mean']:7.3f}   "
               + " ".join(f"{v:5.2f}" for v in nl["per_step"]) + "   " + " ".join(f"{v:5.2f}" for v in nl["per_dim"]), flush=True)
     base = res["fits"]["pose_t"]["nonlinear"]["mean"]
     print(f"\nfrom one frame's state, {100 * base:.0f}% of the action block's variance is determined and "

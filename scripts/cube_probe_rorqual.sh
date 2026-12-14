@@ -3,9 +3,10 @@
 #SBATCH --job-name=epiwm-cube-probe
 #SBATCH --account=rrg-bengioy-ad   # <-- EDIT: your DRAC allocation (rrg-.../def-...)
 #SBATCH --cpus-per-task=16         # CPU by default: NO gpu line, so it starts without waiting for a GPU.
-                                   # 4500 frames per model is a few minutes on 16 cores
+                                   # 3600 frames per model is a few minutes on 16 cores
 #SBATCH --mem=32G
-#SBATCH --time=1:00:00
+#SBATCH --time=2:00:00            # generous until a log confirms the real figure: the job prints the time of
+                                   # every stage ([  123.4s] ...); a single-model run should need far less
 #SBATCH -o outs/%x-%j.out          # relative to the submit dir; `mkdir -p outs` first
 
 # What a Cube latent holds and how planning success depends on it (worldmodel/analysis/cube_probe.py):
@@ -27,6 +28,7 @@
 # A run that has not been trained is skipped. Models trained with a distractor (woodcube) are shown clean frames
 # here: the script does not draw distractors.
 # Other knobs: SEED (3072), N_WINDOWS (500 windows x 6 frames), GOALS (50), MLP=1 (also MLP read-outs of the state),
+# LAG_WINDOWS (200: windows that also get frames at start + 1, 2, 3 for the lag curve's short lags),
 # H5, OUT, DRY_RUN=1 (print the command only).
 #
 # Output: <repo>/results/cube_probe[_<tag>]/cube_probe_{probe,dist,variance,lag,success}.png, cube_probe_metrics.json,
@@ -64,7 +66,7 @@ else
 fi
 
 cd "$REPO_DIR/worldmodel"
-cmd=(python analysis/cube_probe.py --windows "$N_WINDOWS" --goals "$GOALS" --out "$OUT" ${H5:+--h5 "$H5"} --runs "${SPECS[@]}")
+cmd=(python analysis/cube_probe.py --windows "$N_WINDOWS" --goals "$GOALS" --lag-windows "${LAG_WINDOWS:-200}" --out "$OUT" ${H5:+--h5 "$H5"} --runs "${SPECS[@]}")
 if [ "${MLP:-0}" = 1 ]; then cmd+=(--mlp-probe); fi
 echo "+ ${cmd[*]}"
 if [ "${DRY_RUN:-0}" != 1 ]; then "${cmd[@]}"; fi
