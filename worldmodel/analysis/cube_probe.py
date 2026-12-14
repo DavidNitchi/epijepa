@@ -64,6 +64,8 @@ GOAL_OFFSET = 25            # eval.goal_offset_steps (config/eval/cube.yaml)
 STRIDE = 5                  # the planner's frameskip: frames of a window are start, +5, ..., +25
 RADIUS = 0.04               # the simulator's success radius (cube_env._compute_successes)
 BINS = (0.04, 0.10, 0.20)   # metres: cube displacement bins of the "cube moves" split
+FINE = (1, 2, 3)            # env-step lags below one planner step, from extra frames after each window's start
+LAGS = FINE + tuple(range(STRIDE, GOAL_OFFSET + 1, STRIDE))   # the lag curve: 1, 2, 3, 5, 10, ..., 25 env steps
 CUBE, YAW, EFF, GRIP = "privileged_block_0_pos", "privileged_block_0_yaw", "proprio_effector_pos", "proprio_gripper_opening"
 
 
@@ -93,10 +95,14 @@ def load(h5, n_windows, seed):
         assert (ep[win] == ep[starts][:, None]).all() and (step[win] == step[starts][:, None] + offs).all(), \
             "rows of an episode are not consecutive steps"
         rows, inv = np.unique(win, return_inverse=True)
+        # extra frames at start + 1, 2, 3 env steps: the short lags of the distance-versus-lag curve (kept apart, so
+        # every other metric sees the same frames as before)
+        fine = starts[:, None] + np.asarray(FINE)
+        frows, finv = np.unique(fine, return_inverse=True)
         # velocities by finite differences: from the previous row, or to the next one on an episode's first row
         nb = np.where(step[rows] > 0, rows - 1, rows + 1)
         sgn = np.where(step[rows] > 0, 1.0, -1.0)[:, None]
-        need = np.unique(np.concatenate([rows, nb]))
+        need = np.unique(np.concatenate([rows, nb, frows]))
         at = lambda r: np.searchsorted(need, r)
 
         def col(key):
@@ -120,6 +126,7 @@ def load(h5, n_windows, seed):
         vel = {k: sgn * (v[at(rows)] - v[at(nb)]) for k, v in parts.items()}
         d = dict(pixels=f["pixels"][rows], ep=ep[rows], win=inv.reshape(win.shape), starts=starts,
                  **{k: v[at(rows)] for k, v in parts.items()}, vel=np.concatenate([vel[k] for k in parts], 1))
+        d["fine"] = dict(pixels=f["pixels"][frows], idx=finv.reshape(fine.shape), **{k: v[at(frows)] for k, v in parts.items()})
     d["trivial"] = np.linalg.norm(d["cube"][d["win"][:, -1]] - d["cube"][d["win"][:, 0]], axis=1) <= RADIUS
     return cols, d
 
@@ -225,6 +232,37 @@ def along_windows(z, d):
                     ("rho_cubedist cube moves", r_cube[~triv])):
         out[name], out[name + " se"] = mean_se(v)
     return out
+
+
+def lag_curve(r, rf, d):
+    """Distance versus lag: the mean squared distance between frames k env steps apart in the same window, divided
+    by the mean squared distance between two random frames (2 x the total variance), for k in LAGS.
+
+    0 = frames k steps apart are identical, 1 = they are as far apart as unrelated frames: 1 - D(k) is the
+    variance-weighted lag-k autocorrelation of the representation. Two versions: `D` on r as is (the planner's
+    Euclidean metric, dominated by high-variance directions) and `std D` with every coordinate scaled to unit
+    variance (each direction counts the same, as for a per-coordinate normalised score). `D5/D25` is the share of the
+    25-step distance already covered after one planner step: for a smooth code on a straight path ~ (5/25)^2 = 0.04,
+    for a random walk ~ 0.2, for a code that has saturated within one step ~ 1."""
+    w, fi = d["win"], d["fine"]["idx"]
+    out = {}
+    for tag, scale in (("", False), ("std ", True)):
+        a, b = r, rf
+        if scale:
+            mu, sd = r.mean(0), r.std(0).clamp_min(1e-8)
+            a, b = (r - mu) / sd, (rf - mu) / sd
+        rand = 2 * float(((a - a.mean(0)) ** 2).sum(1).mean())
+        for j, k in enumerate(FINE):
+            out[f"{tag}D{k}"] = float(((b[fi[:, j]] - a[w[:, 0]]) ** 2).sum(1).mean()) / rand
+        for m in range(1, w.shape[1]):  # every pair of window frames m planner steps apart
+            i0, i1 = w[:, :-m].reshape(-1), w[:, m:].reshape(-1)
+            out[f"{tag}D{m * STRIDE}"] = float(((a[i1] - a[i0]) ** 2).sum(1).mean()) / rand
+        out[f"{tag}D5/D25"] = out[f"{tag}D{STRIDE}"] / out[f"{tag}D{GOAL_OFFSET}"]
+    return out
+
+
+def state_matrix(src):
+    return torch.from_numpy(np.concatenate([src[k] for k in SETS["cube+arm"]], 1)).double()
 
 
 def spectrum(z):
@@ -440,6 +478,27 @@ def variance_figure(results, out):
     plt.close(fig)
 
 
+def lag_figure(curves, out):
+    """D(k) against the lag k for every model, with the true state and the pixels as references."""
+    plt = plt_()
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), constrained_layout=True)
+    for ax, (tag, title) in zip(axes, (("", "planner's metric (z as is)"), ("std ", "every coordinate at unit variance"))):
+        for label, c in curves.items():
+            ref = label.startswith("(")
+            style = dict(color="k", ls="--") if label == "(true state)" else dict(color="0.55", ls=":") if ref else {}
+            ax.plot(LAGS, [c[f"{tag}D{k}"] for k in LAGS], marker="o", ms=3, lw=1.4, label=label, **style)
+        ax.axvline(STRIDE, color="0.85", lw=0.8, zorder=0)
+        ax.set_xlabel("lag (env steps; one planner step = 5)")
+        ax.set_ylabel("mean squared distance at that lag\n÷ that of two random frames")
+        ax.set_ylim(0, 1.05)
+        ax.set_title(title, fontsize=10)
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].legend(fontsize=7.5, frameon=False)
+    fig.suptitle("How fast the representation moves: distance between frames of one trajectory against their lag", fontsize=11)
+    fig.savefig(out, dpi=160)
+    plt.close(fig)
+
+
 def success_figure(table, out):
     plt = plt_()
     groups = sorted({(r["n"], r["kind"], r["distractor"]) for r in table}, key=lambda g: (g[1] != "standard", g[0], g[2]))
@@ -498,16 +557,23 @@ def main():
     print(f"{len(d['win'])} windows, {n} frames from {h5}, device {device}; the cube moves > {100 * RADIUS:.0f} cm in "
           f"{100 * (~d['trivial']).mean():.0f}% of the windows; {len(goals)} goal frames", flush=True)
 
-    table, results = [], {}
+    table, results, curves = [], {}, {}
 
     def report(label, ckpt, r):
-        row = dict(label=label, checkpoint=ckpt, **{f"probe {k}": v for k, v in r["probe"].items()})
-        for part in ("variance", "goal", "window", "spectrum"):
+        row = dict(label=label, checkpoint=ckpt, **{f"probe {k}": v for k, v in r.get("probe", {}).items()})
+        for part in ("variance", "goal", "window", "spectrum", "lag"):
             row.update({f"{part} {k}": v for k, v in r.get(part, {}).items()})
         table.append(row)
-        p = r["probe"]
-        line = f"{label[:24]:24s} probe R2: cube {p['cube']:.3f} (pos {p['cube position']:.3f}, yaw {p['cube yaw']:.3f})  " \
-               f"arm {p['arm']:.3f} (eff {p['effector']:.3f}, grip {p['gripper']:.3f})  joints {p['arm joints']:.3f}"
+        line = f"{label[:24]:24s} "
+        if "probe" in r:
+            p = r["probe"]
+            line += f"probe R2: cube {p['cube']:.3f} (pos {p['cube position']:.3f}, yaw {p['cube yaw']:.3f})  " \
+                    f"arm {p['arm']:.3f} (eff {p['effector']:.3f}, grip {p['gripper']:.3f})  joints {p['arm joints']:.3f}" + ("\n" + " " * 25 if "lag" in r else "")
+        if "lag" in r:
+            curves[label] = c = r["lag"]
+            line += ("lag curve D(k) " + " ".join(f"{k}:{c[f'D{k}']:.2f}" for k in LAGS) + f"  D5/D25 {c['D5/D25']:.2f}"
+                     + f"  | unit-var coords " + " ".join(f"{k}:{c[f'std D{k}']:.2f}" for k in (1, STRIDE, GOAL_OFFSET))
+                     + f"  D5/D25 {c['std D5/D25']:.2f}")
         if "goal" in r:
             g, v, w = r["goal"], r["variance"], r["window"]
             line += (f"\n{'':24s} cost vs cube rho {g['rho_cube']:.2f} (given arm {g['rho_cube|arm']:.2f})  vs arm rho {g['rho_eff']:.2f} "
@@ -519,9 +585,12 @@ def main():
                      f"erank {r['spectrum']['erank']:.0f}")
         print(line, flush=True)
 
-    # the pixels themselves: the probes' reference
+    # the true state (each column at unit variance) and the pixels themselves: references for the lag curve and probes
+    s, sf = state_matrix(d), state_matrix(d["fine"])
+    mu, sd = s.mean(0), s.std(0).clamp_min(1e-8)
+    report("(true state)", "", dict(lag=lag_curve((s - mu) / sd, (sf - mu) / sd, d)))
     px = pixel_features(d["pixels"])
-    report("(pixels 32x32)", "", dict(probe=probes(px, d, order, False)[0]))
+    report("(pixels 32x32)", "", dict(probe=probes(px, d, order, False)[0], lag=lag_curve(px, pixel_features(d["fine"]["pixels"]), d)))
 
     import stable_worldmodel as swm
     for s in specs:
@@ -531,10 +600,12 @@ def main():
             continue
         model = swm.wm.utils.load_pretrained(ckpt).to(device).eval().requires_grad_(False)
         z = encode(model, d["pixels"], None, device, a.batch, a.seed)[0]
+        zf = encode(model, d["fine"]["pixels"], None, device, a.batch, a.seed)[0]
         del model
         pr, pred = probes(z, d, order, a.mlp_probe)
         g, pts = goal_distance(z, d, goals, keep_pts=10)
-        r = dict(probe=pr, pred=pred, variance=variance(z, d, order), goal=g, pts=pts, window=along_windows(z, d), spectrum=spectrum(z))
+        r = dict(probe=pr, pred=pred, variance=variance(z, d, order), goal=g, pts=pts, window=along_windows(z, d),
+                 spectrum=spectrum(z), lag=lag_curve(z, zf, d))
         results[s["col"]] = r
         report(s["col"], ckpt, r)
 
@@ -566,7 +637,8 @@ def main():
         probe_figure(results, d, order, out / "cube_probe_probe.png")
         dist_figure(results, out / "cube_probe_dist.png")
         variance_figure(results, out / "cube_probe_variance.png")
-        written += ["cube_probe_{probe,dist,variance}.png"]
+        lag_figure(curves, out / "cube_probe_lag.png")
+        written += ["cube_probe_{probe,dist,variance,lag}.png"]
         np.savez_compressed(out / "cube_probe_data.npz", cube=d["cube"], eff=d["eff"], win=d["win"], trivial=d["trivial"],
                             order=order, **{f"{k}|{lab}": v for lab, r in results.items() for k, v in
                                             (("pred_cube", r["pred"]["cube"]), ("pred_eff", r["pred"]["eff"]), ("dist_pts", r["pts"]))})

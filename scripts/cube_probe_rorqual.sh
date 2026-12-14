@@ -3,7 +3,7 @@
 #SBATCH --job-name=epiwm-cube-probe
 #SBATCH --account=rrg-bengioy-ad   # <-- EDIT: your DRAC allocation (rrg-.../def-...)
 #SBATCH --cpus-per-task=16         # CPU by default: NO gpu line, so it starts without waiting for a GPU.
-                                   # 3000 frames per model is a few minutes on 16 cores
+                                   # 4500 frames per model is a few minutes on 16 cores
 #SBATCH --mem=32G
 #SBATCH --time=1:00:00
 #SBATCH -o outs/%x-%j.out          # relative to the submit dir; `mkdir -p outs` first
@@ -13,6 +13,8 @@
 #   goal distance   the planner's cost (latent distance to the goal frame) against the cube's and the arm's
 #                   physical distance to the goal, plain and PARTIAL (cube given arm, arm given cube)
 #   variance        share of the latent's variance explained by cube / arm / cube+arm / +velocities
+#   lag curve       how fast the latent moves: squared distance between frames 1, 2, 3, 5, ..., 25 env steps apart
+#                   in one trajectory, relative to two random frames; the true state and the pixels for reference
 #   success split   the run's LOGGED planning evaluations ($STABLEWM_HOME/<run>/ogb_cube_results.txt, written by
 #                   eval_epiwm_rorqual.sh; no planning here) split into "cube in place" / "cube moves" and by how
 #                   far it moves, next to the random policy's ($STABLEWM_HOME/random/..., from
@@ -27,7 +29,7 @@
 # Other knobs: SEED (3072), N_WINDOWS (500 windows x 6 frames), GOALS (50), MLP=1 (also MLP read-outs of the state),
 # H5, OUT, DRY_RUN=1 (print the command only).
 #
-# Output: <repo>/results/cube_probe[_<tag>]/cube_probe_{probe,dist,variance,success}.png, cube_probe_metrics.json,
+# Output: <repo>/results/cube_probe[_<tag>]/cube_probe_{probe,dist,variance,lag,success}.png, cube_probe_metrics.json,
 # cube_probe_data.npz. The job log prints the table. To get them to your laptop:
 #   scp -r rorqual:epijepa/results/cube_probe .
 
