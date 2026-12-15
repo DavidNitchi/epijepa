@@ -24,6 +24,8 @@
 #                 run it with HELDOUT=1 (in-sample it pays for anything that varies)
 #   latent_act_cond  latent_act's features minus their conditional mean given z_t (ridge on a frozen random MLP
 #                 of z_t): the same score without assuming actions independent of the state (expert data). HELDOUT=1
+#   latent_inv    random MLP features of (z_t, z_{t+1}) -> a_t       inverse dynamics: the action is the fixed target,
+#                 at most frameskip * action_dim directions are paid. HELDOUT=1
 #   next          random CNN features of x_{t+1}    -> z_t
 #   sigreg        LeWM's own regulariser (model=sigreg, weight 0.09)
 #
@@ -172,9 +174,9 @@ PROBE="${PROBE:-}"                 # any arm: dataset column for the detached li
 RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${F_TAG}${D_TAG}${C_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
-    frame|next|latent|latent_delta|latent_skip|latent_act|latent_act_cond|pixel_act)
+    frame|next|latent|latent_delta|latent_skip|latent_act|latent_act_cond|latent_inv|pixel_act)
         ARM_ARGS=(model=epi loss.reg=epi "loss.epi.target=$ARM" "loss.epi.weight=$WEIGHT") ;;
-    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act latent_act_cond pixel_act sigreg)"; exit 1 ;;
+    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act latent_act_cond latent_inv pixel_act sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi

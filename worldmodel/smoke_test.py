@@ -15,7 +15,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train  # noqa: E402
 from epiplexity import (LatentReservoir, Reservoir, StateReservoir, dynamics_epiplexity, epiplexity,  # noqa: E402
-                        heldout_score, latent_dynamics_epiplexity, pixel_act_epiplexity)
+                        heldout_score, inverse_dynamics_epiplexity, latent_dynamics_epiplexity, pixel_act_epiplexity)
 
 torch.manual_seed(0)
 base = ["data=tworoom", "model=epi", "loss.reg=epi"]
@@ -23,6 +23,7 @@ cfg = train.load_cfg(base)
 assert (cfg.loss.epi.target, cfg.loss.epi.detach_inputs, cfg.loss.epi.heldout) == ("frame", False, False), "defaults must stay EpiWM"
 assert train.load_cfg(base + ["loss.epi.target=latent"]).loss.epi.target == "latent"
 assert train.load_cfg(base + ["loss.epi.target=pixel_act"]).loss.epi.target == "pixel_act"
+assert train.load_cfg(base + ["loss.epi.target=latent_inv"]).loss.epi.target == "latent_inv"
 
 # pairing, with ids 10*window + time written into every tensor
 B, T, D = 5, 4, 3
@@ -43,6 +44,7 @@ z, a, dy = train.reg_rows(emb, 3 * ids[..., None].expand(B, T, 4), act, "pixel_a
 assert z.shape == (B * (T - 1), D) and torch.equal(a[:, 0], z[:, 0]) and torch.equal(dy, torch.full((B * (T - 1), 4), 3.0))
 zi, zni, ai = train.idm_rows(emb, act)  # inverse dynamics: (z_t, z_{t+1}, a_t), same pairs as the latent targets
 assert zi.shape == (B * (T - 1), D) and torch.equal(ai[:, 0], zi[:, 0]) and torch.equal(zni[:, 0], zi[:, 0] + 1)
+assert all(torch.equal(u, v) for u, v in zip(train.reg_rows(emb, pix, act, "latent_inv"), (zi, zni, ai))), "latent_inv rows = idm rows"
 print("pairing ok")
 
 # warm-up, floor and probes (train.py "Warm-up and floor"): config, head shape, gradient to the latents only when attached
@@ -127,6 +129,23 @@ except AssertionError:
     pass
 print(f"target=pixel_act    rows={rows[0].shape[0]:3d} held-out S={float(s):7.2f} grad reaches frames [1, 1, 1, 0]")
 
+# latent_inv: inverse dynamics, the same random MLP on (z_t, z_{t+1}) read out onto the fixed action; the gradient reaches
+# every frame (inputs at t = 0..2, z_{t+1} at t = 1..3) through the features only
+inv = LatentReservoir(cfg.model.projector.output_dim, cfg.model.projector.output_dim, cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).eval()
+rows = train.reg_rows(emb, batch["pixels"], batch["action"], "latent_inv")
+assert rows[0].shape == (B * (T - 1), cfg.model.projector.output_dim) and rows[2].shape == (B * (T - 1), A) and not rows[2].requires_grad
+for ho in (False, True):
+    s_inv = inverse_dynamics_epiplexity(*rows, inv, heldout=ho)
+    g = torch.autograd.grad(s_inv, emb, retain_graph=True)[0].abs().sum(-1).mean(0)
+    assert torch.isfinite(s_inv) and torch.isfinite(g).all() and (ho or s_inv > 0), ("latent_inv", ho, s_inv)
+    assert [int(v > 0) for v in g] == [1, 1, 1, 1], ("latent_inv", ho, g)
+    print(f"target=latent_inv   heldout={ho!s:5s} rows={rows[0].shape[0]:3d} S={float(s_inv):7.2f} grad reaches frames [1, 1, 1, 1]")
+try:
+    inverse_dynamics_epiplexity(rows[0], rows[1], rows[2].clone().requires_grad_(), inv)
+    raise RuntimeError("latent_inv must refuse a target that carries gradient")
+except AssertionError:
+    pass
+
 # deeper latent reservoir (loss.epi.latent_depth=2): same first/last layers as depth 1, score and gradient sane
 lat2 = LatentReservoir(cfg.model.projector.output_dim, A, cfg.loss.epi.width, cfg.loss.epi.reservoir_seed, depth=2).eval()
 assert torch.equal(lat2.fz.weight, lat.fz.weight) and torch.equal(lat2.out.weight, lat.out.weight) and len(lat2.mid) == 1
@@ -189,6 +208,24 @@ act = {k: v["latent_act"] for k, v in table.items()}
 assert abs(act["static"]) < 1e-3 * act["state"], act
 assert max(abs(act["noise"]), abs(act["mover"])) < 0.4 * act["state"], act
 assert all(0 < act[k] < act["state"] for k in ("state_static", "state_noise", "state_mover")), act
+# latent_inv on the same latents: only a pair (z_t, z_{t+1}) that identifies the action earns anything held-out. Only the
+# state moves with the action (2 of its 10 dims), so static content, noise and the mover earn ~0
+inv10 = LatentReservoir(192, 192, 192, cfg.loss.epi.reservoir_seed).eval()
+inv_tab = {}
+with torch.no_grad():
+    for kind in ("state", "state_static", "state_noise", "state_mover", "static", "noise", "mover"):
+        vals = [inverse_dynamics_epiplexity(*train.reg_rows(zk, None, ak, "latent_inv"), inv10, heldout=True)
+                for zk, ak in (synthetic(kind, seed) for seed in range(4))]
+        inv_tab[kind] = float(torch.stack(vals).mean())
+print("held-out latent_inv score: " + "  ".join(f"{k}={v:.2f}" for k, v in inv_tab.items()))
+assert inv_tab["state"] > 0, inv_tab
+assert max(abs(inv_tab[k]) for k in ("static", "noise", "mover")) < 0.4 * inv_tab["state"], inv_tab  # measured: 7.4 vs |1.3| at most
+# in-sample it pays for high-rank features whatever they encode (noise ~41 bits, state ~29): run it held-out
+with torch.no_grad():
+    inv_in = {k: float(inverse_dynamics_epiplexity(*train.reg_rows(zk, None, ak, "latent_inv"), inv10))
+              for k, (zk, ak) in (("state", synthetic("state", 0)), ("noise", synthetic("noise", 0)))}
+assert inv_in["noise"] > inv_in["state"], inv_in
+print(f"inverse-dynamics score ok (in-sample: noise {inv_in['noise']:.0f} bits vs state {inv_in['state']:.0f})")
 # in-sample, the same score pays for whatever varies: that is why latent_act runs held-out
 zk, ak = synthetic("noise", 0)
 with torch.no_grad():

@@ -69,6 +69,17 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            the part of the features the policy makes predictable from z_t (0.65-0.75 at R^2(a | state) = 0.64 in
            the test). Near 1 means chi interpolates the rows: the action's signal is going with them.
            loss.epi.boot works as for latent_act.
+  Epi-inv: loss.epi.target=latent_inv, with loss.epi.heldout=true. Inverse dynamics as the score: the same random MLP
+           reservoir (LatentReservoir, built with a z-sized second branch) on (z_t, z_{t+1}), the same exact ridge fit
+           and log-det, with the normalised action block a_t as the target (epiplexity.inverse_dynamics_epiplexity).
+           The target is fixed, so the gradient reaches the encoder through the features only, at both frames
+           (loss.epi.detach_inputs is refused). Only what identifies the action is paid, so static content, distractors
+           that move on their own and noise earn ~0 held-out; but the log-det runs over the action's dimensions, so at
+           most frameskip * action_dim directions (10, or 25 on Cube / Scene) earn anything, and on Reacher even the
+           true state caps the action's R^2 at ~0.17 (see "Warm-up and floor"). A check of the inverse counterpart
+           of latent / latent_act. In-sample it pays for high-rank features whatever they encode: run it held-out.
+             python train.py data=dmc model=epi loss.reg=epi loss.epi.target=latent_inv loss.epi.heldout=true \
+                 loss.epi.weight=1 probe=finger_pos distractor=rect2 max_steps=60000 run_name=reacher_inv_rect2
   Warm-up and floor (epi arms; meant for latent_act, whose score can hold the task state but not create it):
            loss.warmup.reg=<idm|sigreg|pixel_act> loss.warmup.frac=<f>: for the first round(f * max_steps) steps the
            anti-collapse term is not the epi score but
@@ -195,7 +206,7 @@ from stable_worldmodel.wm.utils import save_pretrained
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
 from epiplexity import (LatentReservoir, Reservoir, StateReservoir, dynamics_epiplexity, epiplexity, state_centred,  # noqa: E402  (EpiJEPA, repo root)
-                        latent_dynamics_epiplexity, pixel_act_epiplexity)
+                        inverse_dynamics_epiplexity, latent_dynamics_epiplexity, pixel_act_epiplexity)
 from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood, rect_env  # noqa: E402
 from data_fast import fast_dataset  # noqa: E402
 from gpu_aug import GpuEdgeRects, GpuPipeline  # noqa: E402
@@ -252,7 +263,8 @@ def effective_rank(z):
     return float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
 
 
-TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act", "latent_act_cond", "pixel_act")
+TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act", "latent_act_cond", "latent_inv",
+           "pixel_act")
 
 
 def reg_rows(emb, pixels, action, target):
@@ -263,6 +275,7 @@ def reg_rows(emb, pixels, action, target):
     latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta, latent_act and latent_act_cond score
                                          z_{t+1} - z_t instead (the last two against centred features, see score_fn)
     latent_skip:  (z_t, a_t, z_{t+1} - z_{t-1})   N = B*(T-2): input frames t = 1 .. T-2
+    latent_inv:   (z_t, z_{t+1}, a_t)    N = B*(T-1); inverse dynamics, the action is the target (idm_rows)
     pixel_act:    (z_t, a_t, R_{t+1} - R_t)       N = B*(T-1); `pixels` must then be the frozen CNN reservoir's
                                          features of the frames, [B, T, W] (forward computes them once per batch)
     Pairs never cross a window: slice on the time axis BEFORE flattening.
@@ -272,6 +285,8 @@ def reg_rows(emb, pixels, action, target):
 
     if target == "frame":
         return flat(emb), flat(pixels)
+    if target == "latent_inv":
+        return idm_rows(emb, action)
     if target == "next":
         return flat(emb[:, :-1]), flat(pixels[:, 1:])
     if target == "pixel_act":  # a fixed target: the change of the reservoir's view of the frame
@@ -401,6 +416,8 @@ def main():
     assert not (target == "pixel_act" and bool(cfg.loss.epi.detach_inputs)), \
         "pixel_act's gradient enters through the (z_t, a_t) features only: loss.epi.detach_inputs must be false"
     assert not (px_warm and target == "pixel_act"), "loss.warmup.reg=pixel_act is a warm-up for another target"
+    assert not (target == "latent_inv" and bool(cfg.loss.epi.detach_inputs)), \
+        "latent_inv's gradient enters through the (z_t, z_{t+1}) features only: loss.epi.detach_inputs must be false"
 
     # ---- data (as LeWM's train.py)
     data = build_data(cfg)
@@ -410,8 +427,12 @@ def main():
     model = hydra.utils.instantiate(cfg.model).to(dev)
     sigreg = SIGReg(**cfg.loss.sigreg.kwargs).to(dev)
     reservoir = Reservoir(cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).to(dev).eval()  # frozen random CNN
-    if latent or need_px:  # frozen random MLP on (z_t, a_t) instead of a CNN on frames
+    if (latent and target != "latent_inv") or need_px:  # frozen random MLP on (z_t, a_t) instead of a CNN on frames
         lat_res = LatentReservoir(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
+                                  cfg.loss.epi.width, cfg.loss.epi.reservoir_seed,
+                                  depth=cfg.loss.epi.latent_depth).to(dev).eval()
+    if target == "latent_inv":  # the same random MLP on (z_t, z_{t+1}): its action branch takes z_{t+1}
+        inv_res = LatentReservoir(cfg.model.projector.output_dim, cfg.model.projector.output_dim,
                                   cfg.loss.epi.width, cfg.loss.epi.reservoir_seed,
                                   depth=cfg.loss.epi.latent_depth).to(dev).eval()
     chi, chi_lam, chi_grad = None, float(cfg.loss.epi.get("chi_ridge", 0.01)), bool(cfg.loss.epi.get("chi_grad", False))
@@ -420,7 +441,7 @@ def main():
                              cfg.loss.epi.reservoir_seed + 1000).to(dev).eval()
 
     heldout = bool(cfg.loss.epi.heldout)
-    if use_epi and target in ("latent_act", "latent_act_cond", "pixel_act") and not heldout:
+    if use_epi and target in ("latent_act", "latent_act_cond", "latent_inv", "pixel_act") and not heldout:
         print(f"[{cfg.run_name}] WARNING: target={target} with the in-sample score pays for anything that varies "
               "(noise and moving distractors included); it is meant to run with loss.epi.heldout=true", flush=True)
 
@@ -431,6 +452,8 @@ def main():
     def score_fn(rows, heldout=heldout):
         if target == "pixel_act":
             return px_fn(rows, heldout)
+        if target == "latent_inv":
+            return inverse_dynamics_epiplexity(*rows, inv_res, heldout)
         if latent:
             return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout,
                                               centre_actions=target == "latent_act", chi=chi, chi_lam=chi_lam,

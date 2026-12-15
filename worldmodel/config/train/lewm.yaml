@@ -50,6 +50,8 @@ loss:
                        #   latent_act   action-centred features of (z_t,a_t) -> z_{t+1}-z_t  (only what the action changes; use heldout=true)
                        #   latent_act_cond  latent_act's features minus their conditional mean given z_t (ridge on chi(z_t)):
                        #                the same, without assuming actions independent of the state (expert data; heldout=true)
+                       #   latent_inv   random MLP features of (z_t,z_{t+1}) -> a_t  (inverse dynamics: the action is the
+                       #                fixed target, at most a_dim directions are paid; use heldout=true)
                        #   pixel_act    action-centred features of (z_t,a_t) -> R(x_{t+1})-R(x_t), the CNN reservoir's frame
                        #                change: a fixed target, so the score can create the controlled object (use heldout=true)
     detach_inputs: false   # latent targets only: true = no gradient through the (z_t, a_t) features
