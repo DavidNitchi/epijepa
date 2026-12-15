@@ -185,7 +185,7 @@ def _ridge_residual(x_fit, y_fit, x_eval, y_eval, lam):
     return y_eval - ym - xe @ coef
 
 
-def state_centred(reservoir, chi, z, a, lam=CENTRE_RIDGE, folds=1, centre_actions=True):
+def state_centred(reservoir, chi, z, a, lam=CENTRE_RIDGE, folds=1, centre_actions=True, detach_basis=False, stats=None):
     """Features of (z_t, a_t) with their conditional mean given z_t removed:
 
         h_c(z_i, a_i) = h(z_i, a_i) - E[h(z, a) | z = z_i],   E[. | z] estimated by a ridge of h on chi(z)
@@ -212,11 +212,19 @@ def state_centred(reservoir, chi, z, a, lam=CENTRE_RIDGE, folds=1, centre_action
     distractor credit survives, at 0.003 none, at no visible cost to the action's signal). folds > 1 returns out-of-fold residuals within
     each half (contiguous blocks of rows: whole windows when the folds divide the windows evenly): an in-sample fit of
     a wide chi also explains part of the action's own signal, out-of-fold it cannot.
+
+    detach_basis=True stops the gradient through chi(z): the regressors of the conditional mean are then treated as
+    given, and the gradient reaches z only through the features being centred. Without it the encoder is also paid
+    for moving z so that chi fits E[g | z] worse, which leaves more of it in h_c (the leak the centring removes).
+    stats: a dict to receive "chi_r2", the share of the (centred) features' variance the fit removed, pooled over the
+    halves: under randomised actions only what an in-sample fit absorbs by chance, ~chi width / rows per half for a
+    rich latent; the policy's part comes on top. Near 1 means chi interpolates the rows and the action's signal is
+    gone with them: narrow chi (or more rows) then.
     """
     with torch.autocast(z.device.type, enabled=False):
         z, a = z.float(), a.float()
         h = (action_centred(reservoir, z, a) if centre_actions else reservoir(z, a)).double()
-        c = chi(z).double()
+        c = chi(z.detach() if detach_basis else z).double()
         n, out = z.shape[0], []
         for lo, hi in ((0, n // 2), (n // 2, n)):
             hh, cc = h[lo:hi], c[lo:hi]
@@ -229,19 +237,30 @@ def state_centred(reservoir, chi, z, a, lam=CENTRE_RIDGE, folds=1, centre_action
                 keep = torch.ones(k, dtype=torch.bool, device=z.device)
                 keep[f0:f1] = False
                 out.append(_ridge_residual(cc[keep], hh[keep], cc[f0:f1], hh[f0:f1], lam * int(keep.sum()) / n))
-        return torch.cat(out).float()
+        out = torch.cat(out)
+        if stats is not None:
+            with torch.no_grad():
+                tot = sum(float((h[lo:hi] - h[lo:hi].mean(0)).pow(2).sum()) for lo, hi in ((0, n // 2), (n // 2, n)))
+                stats["chi_r2"] = 1.0 - float(out.pow(2).sum()) / max(tot, 1e-30)
+        return out.float()
 
 
-def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False, centre_actions=False):
+def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, heldout=False, centre_actions=False,
+                               chi=None, chi_lam=CENTRE_RIDGE, chi_grad=False):
     """Score of z_{t+1} against a ridge readout from frozen random features of (z_t, a_t).
 
     Unlike `epiplexity`, the features depend on the encoder (through z_t), so the ridge map is differentiable:
     the encoder is rewarded both for a predictable z_{t+1} and for a z_t whose random features predict it.
     detach_inputs=True stops the second path (gradient through the target only).
     centre_actions=True scores against the action-centred features (`action_centred`).
+    chi (a StateReservoir) scores against the state-centred features instead (`state_centred`, ridge chi_lam; chi_grad
+    = gradient through chi(z), off by default: see detach_basis there); centre_actions is then implied.
     """
     z = z.detach() if detach_inputs else z
-    h = action_centred(reservoir, z, a) if centre_actions else reservoir(z.float(), a.float())
+    if chi is not None:
+        h = state_centred(reservoir, chi, z, a, lam=chi_lam, detach_basis=not chi_grad)
+    else:
+        h = action_centred(reservoir, z, a) if centre_actions else reservoir(z.float(), a.float())
     return heldout_score(z_next, h) if heldout else score(z_next, ridge_map(h))
 
 

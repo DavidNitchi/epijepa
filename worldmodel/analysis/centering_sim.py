@@ -12,8 +12,8 @@ random feature map of z alone (epiplexity.state_centred). Then E[psi_c (z_{t+1} 
 any policy, delta_z = E[z' | z, a] - E[z' | z]: what the action tells about the next latent beyond z.
 
 World (B windows of T frames; rows z_t, a_t, z_{t+1} - z_t, window-major, as train.reg_rows builds them):
-  agent       s in R^2, moved only by the action: s' = (1 - drift) s + beta * B a  (+ proc_noise)
-  distractor  d in R^2, rotates by omega per step whatever the action: predictable, not controllable
+  agent       s in R^agent_dim (2), moved only by the action: s' = (1 - drift) s + beta * B a  (+ proc_noise)
+  distractor  d in R^distractor_dim (2), rotates by omega per step (one plane per pair of dims) whatever the action: predictable, not controllable
   static      16-d, constant within a window;  noise  16-d, fresh every frame
   policy      a = rho * mu(s, d) + sqrt(1 - rho^2) eps,  mu = (K_s s + K_d d) / norm  (unit variance), so rho^2 ~
               R^2(a | state); --policy_on chooses what mu reads. rho = 0 is the randomised-action case
@@ -67,23 +67,26 @@ def world(rho, seed, args):
     """Components [B, T, k], actions [B, T, A] and the policy's mean rho * mu [B, T, A]. The draws do not depend on
     rho (same states, policy matrices and noise at every rho), so the rho sweep compares like with like."""
     g = torch.Generator().manual_seed(seed)
-    B, T, A = args.windows, args.frames, args.a_dim
-    bmat = torch.randn(2, A, generator=g) / math.sqrt(A)
-    ks, kd = torch.randn(A, 2, generator=g), torch.randn(A, 2, generator=g)
+    B, T, A, na, nd = args.windows, args.frames, args.a_dim, args.agent_dim, args.distractor_dim
+    assert nd % 2 == 0, "the distractor rotates in planes: --distractor_dim must be even"
+    bmat = torch.randn(na, A, generator=g) / math.sqrt(A)
+    ks, kd = torch.randn(A, na, generator=g), torch.randn(A, nd, generator=g)
     use_s, use_d = args.policy_on in ("both", "agent"), args.policy_on in ("both", "distractor")
-    norm = math.sqrt(2 * (use_s + use_d))  # unit-variance mu for unit-variance s and d
-    c, sn = math.cos(args.omega), math.sin(args.omega)
-    rot = torch.tensor([[c, -sn], [sn, c]])
-    s, d = torch.randn(B, 2, generator=g), torch.randn(B, 2, generator=g)
+    norm = math.sqrt(na * use_s + nd * use_d)  # unit-variance mu for unit-variance s and d
+    rot = torch.zeros(nd, nd)  # one plane per pair of dims, plane j turning at omega * (1 + 0.3 j)
+    for j in range(nd // 2):
+        c, sn = math.cos(args.omega * (1 + 0.3 * j)), math.sin(args.omega * (1 + 0.3 * j))
+        rot[2 * j:2 * j + 2, 2 * j:2 * j + 2] = torch.tensor([[c, -sn], [sn, c]])
+    s, d = torch.randn(B, na, generator=g), torch.randn(B, nd, generator=g)
     eps = torch.randn(B, T, A, generator=g)
-    proc = torch.randn(B, T, 4, generator=g) * args.proc_noise
+    proc = torch.randn(B, T, na + nd, generator=g) * args.proc_noise
     ss, dd, aa, mm = [], [], [], []
     for t in range(T):
         mu = rho * (use_s * s @ ks.T + use_d * d @ kd.T) / norm
         a = mu + math.sqrt(1 - rho ** 2) * eps[:, t]
         ss.append(s), dd.append(d), aa.append(a), mm.append(mu)
-        s = (1 - args.drift) * s + args.beta * a @ bmat.T + proc[:, t, :2]
-        d = d @ rot.T + proc[:, t, 2:]
+        s = (1 - args.drift) * s + args.beta * a @ bmat.T + proc[:, t, :na]
+        d = d @ rot.T + proc[:, t, na:]
     comps = dict(agent=torch.stack(ss, 1), distractor=torch.stack(dd, 1),
                  static=torch.randn(B, 1, 16, generator=g).expand(B, T, 16),
                  noise=torch.randn(B, T, 16, generator=g))
@@ -185,6 +188,8 @@ def main():
     p.add_argument("--frames", type=int, default=4)
     p.add_argument("--z_dim", type=int, default=192)
     p.add_argument("--a_dim", type=int, default=10)
+    p.add_argument("--agent_dim", type=int, default=2, help="factors of the action-driven agent")
+    p.add_argument("--distractor_dim", type=int, default=2, help="factors of the distractor (even: rotating planes)")
     p.add_argument("--beta", type=float, default=0.3, help="action -> agent gain")
     p.add_argument("--omega", type=float, default=0.5, help="distractor rotation per step (rad)")
     p.add_argument("--drift", type=float, default=0.0, help="action-independent pull of the agent to 0, per step")
@@ -196,7 +201,7 @@ def main():
                    help="default: all but the *_raw arms (they fail by ~90 bits on noise; see the docstring)")
     p.add_argument("--width", type=int, default=192, help="phi's width (training: 192)")
     p.add_argument("--reservoir_seed", type=int, default=4000)
-    p.add_argument("--chi_width", type=int, default=192)
+    p.add_argument("--chi_width", type=int, default=64)
     p.add_argument("--chi_hidden", type=int, default=512)
     p.add_argument("--chi_seed", type=int, default=5000)
     p.add_argument("--lam_chi", type=float, default=CENTRE_RIDGE)
@@ -204,7 +209,7 @@ def main():
     p.add_argument("--oracle_draws", type=int, default=64)
     p.add_argument("--no_ablation", action="store_true")
     p.add_argument("--ablate_rhos", type=float, nargs="+", default=[0.0, 0.8])
-    p.add_argument("--ablate_widths", type=int, nargs="+", default=[32, 128, 512])
+    p.add_argument("--ablate_widths", type=int, nargs="+", default=[32, 64, 192, 512])
     p.add_argument("--ablate_lams", type=float, nargs="+", default=[0.001, 0.01, 0.1, 3.0])
     p.add_argument("--out", type=str, default=None, help="json path; the figure goes next to it (.png)")
     args = p.parse_args()

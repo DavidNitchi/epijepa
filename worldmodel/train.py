@@ -46,6 +46,29 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            loss.epi.boot_steps=<n> decays w linearly to zero over the first n steps (0 = constant). Logged as boot
            (the ratio) and boot_w. EXPERIMENTAL: in a small stand-in (ViT encoder, Reacher frames with rect2)
            w = 0.1 constant and w = 0.3 decayed did not prevent the collapse; it also pays for the distractors.
+  Epi-act-cond: loss.epi.target=latent_act_cond, with loss.epi.heldout=true. latent_act with the centring made
+           robust to a state-dependent policy (expert data). latent_act subtracts the features' mean over the batch's
+           actions, the MARGINAL action distribution; when the action is partly a function of the state, what is left
+           is partly a function of z_t, and that pays for anything in the latent that moves predictably (a distractor
+           the expert reacts to, or that merely shares the latent with what it reacts to). Here the features'
+           CONDITIONAL mean given z_t is removed as well: the action-centred features are ridge-regressed on chi(z_t),
+           a second frozen random MLP of the latent alone, within each half of the batch, and only the residual is
+           scored (epiplexity.state_centred). Under randomised actions this is latent_act in expectation; under any
+           policy, only what the action tells about z_{t+1} beyond z_t is paid. In the synthetic test
+           (analysis/centering_sim.py) a distractor the policy depends on earned ~10-45 bits under latent_act from
+           R^2(a | state) = 0.1 up, ~0-1 here, for ~1-7% of the action's own signal under random actions.
+           The conditional mean is fitted in-sample on each half's N/2 rows, so chi's capacity is a trade-off: too
+           little leaves part of the conditional mean (leak), too much interpolates the rows and removes the action's
+           own signal as well, the more so the more factors the latent has. In the test, with 2 / 6 / 12 agent
+           factors, chi_width 64 kept ~99 / 82 / 84% of the signal under random actions and left ~3 / 10 / 15% of
+           latent_act's distractor credit at R^2(a | state) = 0.64; width 512 left less leak but kept ~70% at 6-12.
+           loss.epi.chi_width (64), loss.epi.chi_ridge (0.01: a shrunken fit leaves part of the conditional mean,
+           i.e. leaks), loss.epi.chi_grad (false: no gradient through chi(z), so the encoder is not paid for making z
+           hard for chi to fit). Logged: chi_r2, the share of the centred features' variance the fit removed. By
+           chance alone it is ~chi_width / (N/2) (~0.33 at the defaults) when the latent is rich; above that it is
+           the part of the features the policy makes predictable from z_t (0.65-0.75 at R^2(a | state) = 0.64 in
+           the test). Near 1 means chi interpolates the rows: the action's signal is going with them.
+           loss.epi.boot works as for latent_act.
   Warm-up and floor (epi arms; meant for latent_act, whose score can hold the task state but not create it):
            loss.warmup.reg=<idm|sigreg|pixel_act> loss.warmup.frac=<f>: for the first round(f * max_steps) steps the
            anti-collapse term is not the epi score but
@@ -145,6 +168,8 @@ Static background (wood), the two fixes under test, each on its own:
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent      loss.epi.weight=0.1 distractor=wood stale_noise=0.5 max_steps=30000 run_name=tw_latent_wood_stale
 Moving distractors (CF-JEPA's sliding rectangles, N = 2) with the action-centred score:
   python train.py data=tworoom model=epi loss.reg=epi loss.epi.target=latent_act loss.epi.heldout=true loss.epi.weight=0.3 distractor=rect2 max_steps=30000 run_name=tw_act_rect2
+Expert (state-dependent) actions, the conditionally centred score:
+  python train.py data=cube model=epi loss.reg=epi loss.epi.target=latent_act_cond loss.epi.heldout=true loss.epi.weight=0.3 max_steps=60000 run_name=cube_act_cond
 Any config key can be overridden with key=value (e.g. seed=2, num_workers=4).
 Throughput: the DataLoader workers only read frames (data_fast.py reads just the frames a window uses; the released
 datasets store 100 frames per compressed chunk, so rewrite them once with scripts/rechunk_h5.py) and ship them as uint8; the sliding rectangles, the preprocessing and the noise patch run on the batch on the GPU
@@ -169,7 +194,7 @@ from stable_worldmodel.wm.utils import save_pretrained
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent))
-from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402  (EpiJEPA, repo root)
+from epiplexity import (LatentReservoir, Reservoir, StateReservoir, dynamics_epiplexity, epiplexity, state_centred,  # noqa: E402  (EpiJEPA, repo root)
                         latent_dynamics_epiplexity, pixel_act_epiplexity)
 from distractor import EdgeRects, EpisodeWood, NoisePatch, RectFrames, StaleNoise, WoodFrames, is_rect, is_wood, rect_env  # noqa: E402
 from data_fast import fast_dataset  # noqa: E402
@@ -227,7 +252,7 @@ def effective_rank(z):
     return float(torch.exp(-(p * p.clamp_min(1e-12).log()).sum()))
 
 
-TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act", "pixel_act")
+TARGETS = ("frame", "next", "latent", "latent_delta", "latent_skip", "latent_act", "latent_act_cond", "pixel_act")
 
 
 def reg_rows(emb, pixels, action, target):
@@ -235,8 +260,8 @@ def reg_rows(emb, pixels, action, target):
 
     frame:        (z_t, x_t)             every frame with its own embedding (EpiWM), N = B*T
     next:         (z_t, x_{t+1})         N = B*(T-1)
-    latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta and latent_act score z_{t+1} - z_t instead
-                                         (latent_act against action-centred features, see score_fn)
+    latent:       (z_t, a_t, z_{t+1})    N = B*(T-1); latent_delta, latent_act and latent_act_cond score
+                                         z_{t+1} - z_t instead (the last two against centred features, see score_fn)
     latent_skip:  (z_t, a_t, z_{t+1} - z_{t-1})   N = B*(T-2): input frames t = 1 .. T-2
     pixel_act:    (z_t, a_t, R_{t+1} - R_t)       N = B*(T-1); `pixels` must then be the frozen CNN reservoir's
                                          features of the frames, [B, T, W] (forward computes them once per batch)
@@ -255,7 +280,7 @@ def reg_rows(emb, pixels, action, target):
         assert emb.shape[1] >= 3, "latent_skip needs windows of at least 3 frames"
         return flat(emb[:, 1:-1]), flat(action[:, 1:-1]), flat(emb[:, 2:] - emb[:, :-2])
     z, z_next = emb[:, :-1], emb[:, 1:]
-    return flat(z), flat(action[:, :-1]), flat(z_next - z if target in ("latent_delta", "latent_act") else z_next)
+    return flat(z), flat(action[:, :-1]), flat(z_next - z if target in ("latent_delta", "latent_act", "latent_act_cond") else z_next)
 
 
 def idm_rows(emb, action):
@@ -389,9 +414,13 @@ def main():
         lat_res = LatentReservoir(cfg.model.projector.output_dim, cfg.model.action_encoder.input_dim,
                                   cfg.loss.epi.width, cfg.loss.epi.reservoir_seed,
                                   depth=cfg.loss.epi.latent_depth).to(dev).eval()
+    chi, chi_lam, chi_grad = None, float(cfg.loss.epi.get("chi_ridge", 0.01)), bool(cfg.loss.epi.get("chi_grad", False))
+    if target == "latent_act_cond":  # frozen random MLP on z_t alone: the regressors of the features' conditional mean
+        chi = StateReservoir(cfg.model.projector.output_dim, int(cfg.loss.epi.get("chi_width", 64)),
+                             cfg.loss.epi.reservoir_seed + 1000).to(dev).eval()
 
     heldout = bool(cfg.loss.epi.heldout)
-    if use_epi and target in ("latent_act", "pixel_act") and not heldout:
+    if use_epi and target in ("latent_act", "latent_act_cond", "pixel_act") and not heldout:
         print(f"[{cfg.run_name}] WARNING: target={target} with the in-sample score pays for anything that varies "
               "(noise and moving distractors included); it is meant to run with loss.epi.heldout=true", flush=True)
 
@@ -404,11 +433,13 @@ def main():
             return px_fn(rows, heldout)
         if latent:
             return latent_dynamics_epiplexity(*rows, lat_res, cfg.loss.epi.detach_inputs, heldout,
-                                              centre_actions=target == "latent_act")
+                                              centre_actions=target == "latent_act", chi=chi, chi_lam=chi_lam,
+                                              chi_grad=chi_grad)
         return (dynamics_epiplexity if target == "next" else epiplexity)(*rows, reservoir, heldout)
 
     boot, boot_steps = float(cfg.loss.epi.get("boot", 0.0)), int(cfg.loss.epi.get("boot_steps", 0))
-    assert boot == 0 or (use_epi and target == "latent_act"), "loss.epi.boot is the bootstrap of target=latent_act"
+    assert boot == 0 or (use_epi and target in ("latent_act", "latent_act_cond")), \
+        "loss.epi.boot is the bootstrap of target=latent_act / latent_act_cond"
 
     def boot_fn(rows, heldout=heldout):
         """The plain latent score of the action-centred arm's rows: z_{t+1} from features of (z_t, a_t)."""
@@ -621,6 +652,11 @@ def main():
                     row["probe_r2"] = float(p_r2.mean())
                 if boot:  # the bootstrap term as it entered this step's loss (0 once its weight has decayed away)
                     row.update(boot=float(sb.detach()) if bw > 0 else 0.0, boot_w=bw)
+                if chi is not None:  # share of the centred features' variance chi(z_t) explained (the policy's part)
+                    with torch.no_grad():
+                        st = {}
+                        state_centred(lat_res, chi, rows[0].detach(), rows[1].detach(), lam=chi_lam, stats=st)
+                        row["chi_r2"] = st["chi_r2"]
                 if heldout:  # the in-sample score of the same batch: epi_in - epi_ratio is the credit given to noise
                     with torch.no_grad():
                         row["epi_in"] = float(score_fn([r.detach() for r in rows], heldout=False)) / S0

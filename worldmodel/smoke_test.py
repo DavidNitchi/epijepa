@@ -14,7 +14,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import train  # noqa: E402
-from epiplexity import (LatentReservoir, Reservoir, dynamics_epiplexity, epiplexity,  # noqa: E402
+from epiplexity import (LatentReservoir, Reservoir, StateReservoir, dynamics_epiplexity, epiplexity,  # noqa: E402
                         heldout_score, latent_dynamics_epiplexity, pixel_act_epiplexity)
 
 torch.manual_seed(0)
@@ -80,26 +80,29 @@ cfg.model.action_encoder.input_dim = A
 model = hydra.utils.instantiate(cfg.model).train()
 cnn = Reservoir(cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).eval()
 lat = LatentReservoir(cfg.model.projector.output_dim, A, cfg.loss.epi.width, cfg.loss.epi.reservoir_seed).eval()
+chi_train = StateReservoir(cfg.model.projector.output_dim, cfg.loss.epi.chi_width, cfg.loss.epi.reservoir_seed + 1000).eval()
 B, T, H, P = 8, cfg.history_size + cfg.num_preds, cfg.history_size, cfg.num_preds
 batch = dict(pixels=torch.randn(B, T, 3, cfg.img_size, cfg.img_size), action=torch.randn(B, T, A))
 out = model.encode(batch)
 emb = out["emb"].float()
 l_pred = (model.predict(emb[:, :H], out["act_emb"][:, :H]).float() - emb[:, P:]).pow(2).mean()
 for target, detach in (("frame", False), ("next", False), ("latent", False), ("latent", True), ("latent_delta", False),
-                       ("latent_skip", False), ("latent_skip", True), ("latent_act", False), ("latent_act", True)):
+                       ("latent_skip", False), ("latent_skip", True), ("latent_act", False), ("latent_act", True),
+                       ("latent_act_cond", False), ("latent_act_cond", True)):
+    ckw = dict(centre_actions=target == "latent_act", chi=chi_train if target == "latent_act_cond" else None)
     rows = train.reg_rows(emb, batch["pixels"], batch["action"], target)
     if target.startswith("latent"):
-        s = latent_dynamics_epiplexity(*rows, lat, detach, centre_actions=target == "latent_act")
+        s = latent_dynamics_epiplexity(*rows, lat, detach, **ckw)
     else:
         s = (dynamics_epiplexity if target == "next" else epiplexity)(*rows, cnn)
     g = torch.autograd.grad(s, emb, retain_graph=True)[0].abs().sum(-1).mean(0)  # gradient per frame index
     assert torch.isfinite(s) and s > 0 and torch.isfinite(g).all(), target
     want = dict(frame=[1, 1, 1, 1], next=[1, 1, 1, 0], latent=[0 if detach else 1, 1, 1, 1], latent_delta=[1, 1, 1, 1],
                 latent_skip=[1, 1, 1, 1],  # skip: frames 0, 1 are subtracted, 2, 3 are targets, 1, 2 are inputs
-                latent_act=[1, 1, 1, 1])[target]
+                latent_act=[1, 1, 1, 1], latent_act_cond=[1, 1, 1, 1])[target]
     assert [int(v > 0) for v in g] == want, (target, detach, g)
     if target.startswith("latent"):
-        sh = latent_dynamics_epiplexity(*rows, lat, detach, heldout=True, centre_actions=target == "latent_act")
+        sh = latent_dynamics_epiplexity(*rows, lat, detach, heldout=True, **ckw)
     else:
         sh = (dynamics_epiplexity if target == "next" else epiplexity)(*rows, cnn, heldout=True)
     gh = torch.autograd.grad(sh, emb, retain_graph=True)[0]

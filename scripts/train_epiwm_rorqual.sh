@@ -22,6 +22,8 @@
 #   latent_skip   random MLP features of (z_t, a_t) -> z_{t+1} - z_{t-1}   static content cancels in the target
 #   latent_act    action-centred features of (z_t, a_t) -> z_{t+1} - z_t   only what the action changes is paid;
 #                 run it with HELDOUT=1 (in-sample it pays for anything that varies)
+#   latent_act_cond  latent_act's features minus their conditional mean given z_t (ridge on a frozen random MLP
+#                 of z_t): the same score without assuming actions independent of the state (expert data). HELDOUT=1
 #   next          random CNN features of x_{t+1}    -> z_t
 #   sigreg        LeWM's own regulariser (model=sigreg, weight 0.09)
 #
@@ -85,6 +87,9 @@
 #   #                Diagnostic only, no tag. The Reacher wrapper sets PROBE=finger_pos
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,WARM_REG=sigreg,WARM_FRAC=0.1,ARMS=latent_act,WEIGHTS="0.3 1" scripts/train_epiwm_rorqual.sh
 #   sbatch --export=ALL,DISTRACTOR=rect2,HELDOUT=1,SIGFLOOR=0.003,ARMS=latent_act,WEIGHTS=1 scripts/train_epiwm_rorqual.sh
+#   # state-dependent (expert) actions: latent_act against its conditionally centred version (train.py "Epi-act-cond"),
+#   # e.g. on Cube; CHI_WIDTH=<w> sets chi's width (default 64, runs tagged _chi<w>); chi_r2 is logged
+#   sbatch --array=0-1 --export=ALL,HELDOUT=1,ARMS="latent_act latent_act_cond",WEIGHTS=1 scripts/train_epiwm_cube_rorqual.sh
 #
 # Other environments: ENV_NAME selects the dataset, train/eval config, step budget and run-name prefix
 # (tworoom: 30k steps, runs tw_*; cube, pusht and scene: 60k steps, runs cube_*, pusht_* and scene_*). Use the
@@ -161,13 +166,15 @@ if [ "$WARM_FRAC" != 0 ] && [ "$ARM" != sigreg ]; then
 fi
 SIGFLOOR="${SIGFLOOR:-0}"          # epi arms: constant SIGReg weight in the epi loss (loss.epi.sigreg_floor). 0 = off
 F_TAG=""; if [ "$SIGFLOOR" != 0 ] && [ "$ARM" != sigreg ]; then F_TAG="_sigfloor$SIGFLOOR"; fi
+CHI_WIDTH="${CHI_WIDTH:-}"         # latent_act_cond: width of chi(z_t) (loss.epi.chi_width); empty = config's 64. Tag _chi<w>
+C_TAG=""; if [ -n "$CHI_WIDTH" ] && [ "$ARM" = latent_act_cond ]; then C_TAG="_chi$CHI_WIDTH"; fi
 PROBE="${PROBE:-}"                 # any arm: dataset column for the detached linear probe (train.py probe=). Diagnostic, no tag
-RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${F_TAG}${D_TAG}${RUN_TAG:+_$RUN_TAG}"
+RUN_NAME="${PREFIX}_${ARM}_s${SEED}${W_TAG}${H_TAG}${N_TAG}${S_TAG}${I_TAG}${F_TAG}${D_TAG}${C_TAG}${RUN_TAG:+_$RUN_TAG}"
 case "$ARM" in
     sigreg) ARM_ARGS=(model=sigreg loss.reg=sigreg) ;;
-    frame|next|latent|latent_delta|latent_skip|latent_act|pixel_act)
+    frame|next|latent|latent_delta|latent_skip|latent_act|latent_act_cond|pixel_act)
         ARM_ARGS=(model=epi loss.reg=epi "loss.epi.target=$ARM" "loss.epi.weight=$WEIGHT") ;;
-    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act pixel_act sigreg)"; exit 1 ;;
+    *) echo "ERROR: unknown arm '$ARM' (frame next latent latent_delta latent_skip latent_act latent_act_cond pixel_act sigreg)"; exit 1 ;;
 esac
 if [ -n "$H_TAG" ]; then ARM_ARGS+=(loss.epi.heldout=true); fi
 if [ -n "$N_TAG" ]; then ARM_ARGS+=("distractor=$DISTRACTOR"); fi
@@ -175,6 +182,7 @@ if [ -n "$S_TAG" ]; then ARM_ARGS+=("stale_noise=$STALE" "stale_cells=$STALE_CEL
 if [ -n "$D_TAG" ]; then ARM_ARGS+=("loss.epi.latent_depth=$LATENT_DEPTH"); fi
 if [ -n "$I_TAG" ]; then ARM_ARGS+=("loss.warmup.reg=$WARM_REG" "loss.warmup.frac=$WARM_FRAC" "loss.warmup.weight=$WARM_W"); fi
 if [ -n "$F_TAG" ]; then ARM_ARGS+=("loss.epi.sigreg_floor=$SIGFLOOR"); fi
+if [ -n "$C_TAG" ]; then ARM_ARGS+=("loss.epi.chi_width=$CHI_WIDTH"); fi
 if [ -n "$PROBE" ]; then ARM_ARGS+=("probe=$PROBE"); fi
 
 echo "$(date) env=$ENV_NAME task=$IDX arm=$ARM lambda=$WEIGHT seed=$SEED steps=$STEPS warmup=$WARM_REG:$WARM_FRAC sigfloor=$SIGFLOOR probe=${PROBE:-none} run=$RUN_NAME"
