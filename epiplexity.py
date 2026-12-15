@@ -264,6 +264,23 @@ def latent_dynamics_epiplexity(z, a, z_next, reservoir, detach_inputs=False, hel
     return heldout_score(z_next, h) if heldout else score(z_next, ridge_map(h))
 
 
+def inverse_dynamics_epiplexity(z, z_next, a, reservoir, heldout=False):
+    """Score of the action a_t against a ridge readout from frozen random features of (z_t, z_{t+1}): the inverse
+    counterpart of `latent_dynamics_epiplexity`, with the same reservoir, the same exact ridge fit and the same log-det,
+    only the readout's input and target swapped.
+
+    reservoir is a LatentReservoir(z_dim, z_dim, ...): its first branch takes z_t, its second (the action branch of the
+    forward score) z_{t+1}. The target is the fixed action block (no gradient), so the encoder is paid only through the
+    features, at both frames: for a pair (z_t, z_{t+1}) whose random features identify the action. The log-det runs over
+    the action's dimensions, so at most a_dim directions earn anything (an inverse-dynamics loss's cap). In-sample, a ridge
+    on as many features as half the rows explains much of any target, so higher-rank features earn more whatever they
+    encode: run it held-out, where only action-predictive structure counts.
+    """
+    assert not a.requires_grad, "inverse dynamics' target is the action: it must carry no gradient"
+    h = reservoir(z.float(), z_next.float())
+    return heldout_score(a, h) if heldout else score(a, ridge_map(h))
+
+
 def pixel_act_epiplexity(z, a, y, reservoir, heldout=True):
     """Score of a FIXED target y (frozen random-CNN features of the frame change, R(x_{t+1}) - R(x_t)) against the
     action-centred features of (z_t, a_t): how much of what the action does to the image becomes readable once
