@@ -17,7 +17,8 @@
 #
 # One-time setup on a LOGIN node:
 #   git clone https://github.com/petr-ivashkov/sensorimotor-world-model ~/sensorimotor-world-model   # next to this repo
-#   (cd ~/sensorimotor-world-model && git checkout b6f6ec2 && uv sync --locked)                      # SMWM's locked venv
+#   (cd ~/sensorimotor-world-model && git checkout b6f6ec2)
+#   bash scripts/setup_smwm_rorqual.sh                   # SMWM's venv: its locked versions, only what training imports
 #   bash scripts/download_lewm_data_rorqual.sh cube      # the dataset, as for this repo's own runs
 # Submit from the repo root:
 #   sbatch --export=ALL,ENV_NAME=cube scripts/train_smwm_rorqual.sh                        # -> run smwm_cube_s0
