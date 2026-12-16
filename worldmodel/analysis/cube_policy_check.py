@@ -48,6 +48,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from action_identifiability import Observer, valid_rows  # noqa: E402
+from h5_cache import cached_columns  # noqa: E402
 
 CUBE, YAW, QUAT = "privileged_block_0_pos", "privileged_block_0_yaw", "privileged_block_0_quat"
 EFF, GRIP = "proprio_effector_pos", "proprio_gripper_opening"
@@ -58,31 +59,32 @@ def yaw_from_quat(q):
     return np.arctan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z))
 
 
-def load(path):
-    """The columns this check needs, flattened to [N, d] float64 (ep as int64)."""
+# every column load() may read (those the h5 lacks are skipped): h5_cache.py caches them once per dataset
+COLUMNS = ("ep_idx", "episode_idx", "action", CUBE, YAW, QUAT, EFF, GRIP, "proprio_joint_pos", "qpos", "qvel", "observation")
+
+
+def load(path, cache_dir=None, workers=None, use_cache=True):
+    """The columns this check needs, flattened to [N, d] float64 (ep as int64). Read through h5_cache: on a shared
+    file system each chunk of the h5 is a separate slow read, so the columns are read once, in parallel, and kept."""
     with h5py.File(path, "r") as f:
         print(f"{path}: columns " + ", ".join(f"{k}{tuple(f[k].shape[1:])}" for k in sorted(f.keys())
                                               if isinstance(f[k], h5py.Dataset)), flush=True)
-        def get(k):  # whole columns: contiguous reads, timed (a slow read here means a busy file system)
-            t = time.time()
-            v = f[k][:].reshape(len(f[k]), -1).astype(np.float64)
-            print(f"  read {k} {v.shape} (chunks={f[k].chunks}) in {time.time() - t:.1f}s", flush=True)
-            return v
-
-        ep_key = next(c for c in ("ep_idx", "episode_idx") if c in f)
-        d = dict(ep=get(ep_key).reshape(-1).astype(np.int64), act=get("action"), cube=get(CUBE)[:, :3],
-                 eff=get(EFF)[:, :3], grip=get(GRIP)[:, :1])
-        d["yaw"] = get(YAW)[:, 0] if YAW in f else yaw_from_quat(get(QUAT)[:, :4])
-        if "proprio_joint_pos" in f:
-            d["joints"] = get("proprio_joint_pos")
+    c = cached_columns(path, COLUMNS, cache_dir, workers, use_cache)
+    get = lambda k: c[k].reshape(len(c[k]), -1).astype(np.float64)
+    ep_key = next(k for k in ("ep_idx", "episode_idx") if k in c)
+    d = dict(ep=c[ep_key].reshape(-1).astype(np.int64), act=get("action"), cube=get(CUBE)[:, :3],
+             eff=get(EFF)[:, :3], grip=get(GRIP)[:, :1])
+    d["yaw"] = get(YAW)[:, 0] if YAW in c else yaw_from_quat(get(QUAT)[:, :4])
+    if "proprio_joint_pos" in c:
+        d["joints"] = get("proprio_joint_pos")
+    else:
+        print("NOTE: no proprio_joint_pos; the arm joints are qpos[:, :6]")
+        d["joints"] = get("qpos")[:, :6]
+    for k in ("qvel", "observation"):
+        if k in c:
+            d[k] = get(k)
         else:
-            print("NOTE: no proprio_joint_pos; the arm joints are qpos[:, :6]")
-            d["joints"] = get("qpos")[:, :6]
-        for k in ("qvel", "observation"):
-            if k in f:
-                d[k] = get(k)
-            else:
-                print(f"NOTE: no {k} column: the sets that need it are skipped")
+            print(f"NOTE: no {k} column: the sets that need it are skipped")
     return d
 
 
@@ -95,10 +97,13 @@ def main():
     ap.add_argument("--width", type=int, default=512, help="random features of the nonlinear observer")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="", help="also write the numbers to this json file")
+    ap.add_argument("--workers", type=int, default=None, help="parallel readers of the h5 (default: the job's CPUs)")
+    ap.add_argument("--cache-dir", default=None, help="where the h5's columns are kept (default $STABLEWM_HOME/cache)")
+    ap.add_argument("--no-cache", action="store_true", help="read the h5 (in parallel) without reading or writing a cache")
     a = ap.parse_args()
     t0 = time.time()
     K = a.frameskip
-    d = load(a.h5)
+    d = load(a.h5, a.cache_dir, a.workers, not a.no_cache)
     print(f"loaded in {time.time() - t0:.0f}s", flush=True)
     ep, act = d["ep"], d["act"]
     pose = np.concatenate([d["cube"], np.sin(4 * d["yaw"])[:, None], np.cos(4 * d["yaw"])[:, None], d["eff"], d["grip"],

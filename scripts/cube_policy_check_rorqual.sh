@@ -15,7 +15,8 @@
 # state with velocities, and with the previous action block. A property of the data, not of a model: run it once.
 #
 #   sbatch scripts/cube_policy_check_rorqual.sh
-# Knobs: H5, N (60000 frames), WIDTH (512 random features), OUT_NAME (cube_policy), DRY_RUN=1.
+# Knobs: H5, N (60000 frames), WIDTH (512 random features), OUT_NAME (cube_policy), CACHE_DIR, WORKERS (32), DRY_RUN=1.
+# The columns come from the cache scripts/cube_cache_rorqual.sh builds (built here if missing, which can be slow).
 #
 # Output: <repo>/results/<OUT_NAME>.json, and the table in the job log.
 
@@ -32,6 +33,7 @@ export OMP_NUM_THREADS="$CPUS" MKL_NUM_THREADS="$CPUS" OPENBLAS_NUM_THREADS="$CP
 
 cd "$REPO_DIR/worldmodel"
 cmd=(python analysis/cube_policy_check.py --n "${N:-60000}" --width "${WIDTH:-512}"
-     --out "$REPO_DIR/results/${OUT_NAME:-cube_policy}.json" ${H5:+--h5 "$H5"})
+     --out "$REPO_DIR/results/${OUT_NAME:-cube_policy}.json" ${H5:+--h5 "$H5"}
+     --workers "${WORKERS:-32}" ${CACHE_DIR:+--cache-dir "$CACHE_DIR"})
 echo "+ ${cmd[*]}"
 if [ "${DRY_RUN:-0}" != 1 ]; then "${cmd[@]}"; fi

@@ -9,6 +9,7 @@ outs/
 results/rorqual_results/
 *.png
 *.pdf
+*.json
 results
 results_deprecated
 *.pptx

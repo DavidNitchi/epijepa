@@ -5,8 +5,9 @@
 #SBATCH --cpus-per-task=16         # CPU by default: NO gpu line, so it starts without waiting for a GPU.
                                    # 3600 frames per model is a few minutes on 16 cores
 #SBATCH --mem=32G
-#SBATCH --time=2:00:00            # generous until a log confirms the real figure: the job prints the time of
-                                   # every stage ([  123.4s] ...); a single-model run should need far less
+#SBATCH --time=1:00:00            # with the cache built (scripts/cube_cache_rorqual.sh): loading takes seconds and a
+                                   # model ~5 min (log: [  123.4s] per stage). Building the cache here instead can
+                                   # take much longer on a busy scratch: build it first, or raise this
 #SBATCH -o outs/%x-%j.out          # relative to the submit dir; `mkdir -p outs` first
 
 # What a Cube latent holds and how planning success depends on it (worldmodel/analysis/cube_probe.py):
@@ -25,10 +26,16 @@
 #   sbatch --export=ALL,RUN=cube_latent_s3072_w0.1:weights_step30000.pt scripts/cube_probe_rorqual.sh
 #   sbatch --export=ALL,RUNS="SIGReg=cube_sigreg_s3072;Latent 0.1=cube_latent_s3072_w0.1" scripts/cube_probe_rorqual.sh
 #   sbatch scripts/cube_probe_rorqual.sh     # default: released LeWM, our SIGReg, frame score, latent score (SEED)
+# Data: the h5's columns and sampled frames are read through a cache ($STABLEWM_HOME/cache/cube_single_expert/,
+# worldmodel/analysis/h5_cache.py). Reading the 102 GB h5 directly is slow and erratic on scratch (88 s to 5120 s
+# per small column); build the cache once with scripts/cube_cache_rorqual.sh and queue probes after it:
+#   jid=$(sbatch --parsable scripts/cube_cache_rorqual.sh)
+#   sbatch --dependency=afterok:$jid --export=ALL,RUN=... scripts/cube_probe_rorqual.sh
 # A run that has not been trained is skipped. Models trained with a distractor (woodcube) are shown clean frames
 # here: the script does not draw distractors.
 # Other knobs: SEED (3072), N_WINDOWS (500 windows x 6 frames), GOALS (50), MLP=1 (also MLP read-outs of the state),
 # LAG_WINDOWS (200: windows that also get frames at start + 1, 2, 3 for the lag curve's short lags),
+# CACHE_DIR ($STABLEWM_HOME/cache), WORKERS (32 parallel readers when the cache has to be built),
 # H5, OUT, DRY_RUN=1 (print the command only).
 #
 # Output: <repo>/results/cube_probe[_<tag>]/cube_probe_{probe,dist,variance,lag,success}.png, cube_probe_metrics.json,
@@ -66,7 +73,7 @@ else
 fi
 
 cd "$REPO_DIR/worldmodel"
-cmd=(python analysis/cube_probe.py --windows "$N_WINDOWS" --goals "$GOALS" --lag-windows "${LAG_WINDOWS:-200}" --out "$OUT" ${H5:+--h5 "$H5"} --runs "${SPECS[@]}")
+cmd=(python analysis/cube_probe.py --windows "$N_WINDOWS" --goals "$GOALS" --lag-windows "${LAG_WINDOWS:-200}" --workers "${WORKERS:-32}" ${CACHE_DIR:+--cache-dir "$CACHE_DIR"} --out "$OUT" ${H5:+--h5 "$H5"} --runs "${SPECS[@]}")
 if [ "${MLP:-0}" = 1 ]; then cmd+=(--mlp-probe); fi
 echo "+ ${cmd[*]}"
 if [ "${DRY_RUN:-0}" != 1 ]; then "${cmd[@]}"; fi
