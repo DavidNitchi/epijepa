@@ -23,7 +23,10 @@
 #                   `sbatch --export=ALL,ENV_NAME=cube,RUN_NAME=random scripts/eval_epiwm_rorqual.sh`)
 #
 #   sbatch --export=ALL,RUN=cube_latent_s3072_w0.1 scripts/cube_probe_rorqual.sh        # one checkpoint
-#   sbatch --export=ALL,RUN=cube_latent_s3072_w0.1:weights_step30000.pt scripts/cube_probe_rorqual.sh
+#   sbatch --export=ALL,RUN=cube_latent_s3072_w0.1,STEPS=30000 scripts/cube_probe_rorqual.sh   # an earlier one
+#   sbatch --export=ALL,RUN=cube_latent_s3072_w0.1:weights_step30000.pt scripts/cube_probe_rorqual.sh   # the same
+#     -> results/cube_probe_cube_latent_s3072_w0.1_step30000/ (training saves weights_step<N>.pt every 10k steps)
+#   sbatch --export=ALL,RUNS="30k=cube_latent_s3072_w0.1:weights_step30000.pt;60k=cube_latent_s3072_w0.1" ...  # side by side
 #   sbatch --export=ALL,RUNS="SIGReg=cube_sigreg_s3072;Latent 0.1=cube_latent_s3072_w0.1" scripts/cube_probe_rorqual.sh
 #   sbatch scripts/cube_probe_rorqual.sh     # default: released LeWM, our SIGReg, frame score, latent score (SEED)
 # Data: the h5's columns and sampled frames are read through a cache ($STABLEWM_HOME/cache/cube_single_expert/,
@@ -63,8 +66,13 @@ if [ -n "${RUNS:-}" ]; then
     IFS=';' read -r -a SPECS <<< "$RUNS"
     OUT="${OUT:-$REPO_DIR/results/cube_probe_custom}"
 elif [ -n "${RUN:-}" ]; then
-    SPECS=("${RUN%%:*}=$RUN")
-    OUT="${OUT:-$REPO_DIR/results/cube_probe_${RUN%%:*}}"
+    # RUN=<run>[:<checkpoint file>], or STEPS=<N> for weights_step<N>.pt; no checkpoint = the run's latest.
+    # An explicit checkpoint goes into the label and the output folder, so it does not overwrite the latest's.
+    R="${RUN%%:*}"; C=""; [ "$R" = "$RUN" ] || C="${RUN#*:}"
+    [ -n "$C" ] || [ -z "${STEPS:-}" ] || C="weights_step${STEPS}.pt"
+    CL="${C%.pt}"; CL="${CL#weights_}"     # weights_step30000.pt -> step30000
+    SPECS=("$R${CL:+ $CL}=$R${C:+:$C}")
+    OUT="${OUT:-$REPO_DIR/results/cube_probe_${R}${CL:+_$CL}}"
 else
     SPECS=("Released LeWM=released_lewm_cube" "SIGReg=cube_sigreg_s$SEED" "Frame score=cube_frame_s$SEED"
            "Latent score=cube_latent_s${SEED}_w0.1")
