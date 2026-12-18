@@ -52,6 +52,9 @@
 # Output: eval.py appends config + metrics to $STABLEWM_HOME/<run>/<env>_results.txt and writes the episode
 # videos next to it; this script also appends "run  checkpoint  n  success%  date  [distractor=<px>]" to
 # <repo>/outs/<env>_success.tsv. The videos are written from the raw frames, so they never show the noise patch.
+# Nor the wood or the rectangles: env_<i>.mp4 are the simulator's frames. With DISTRACTOR=wood* / rect*, eval.py
+# also writes planner_view_env_<i>.mp4 for the first 4 starts (observation above, goal below): what the planner
+# was actually shown. On dataset frames, as training draws them: python worldmodel/analysis/show_distractor.py
 
 # Don't use `-u`: virtualenv/activate scripts reference unbound vars.
 set -eo pipefail

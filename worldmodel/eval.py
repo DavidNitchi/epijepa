@@ -64,7 +64,44 @@ class CheckedWorld(swm.World):
         return super()._run(*args, **kwargs)
 
 
-class WoodPolicy(swm.policy.WorldModelPolicy):
+class PlannerView:
+    """[EpiWM addition] Mixin for the distractor policies: keeps the observation and goal frames the planner is GIVEN
+    (after the distractor is drawn) for the first `dump` environments, written by `write_view` as
+    planner_view_env_<i>.mp4 (observation above, goal below, one frame per call), next to the library's env_<i>.mp4.
+    The library's videos are recorded from World.infos, the simulator's own frames, which the distractor policies
+    never modify (they draw on a copy): those videos never show the wood or the rectangles, these do."""
+
+    dump = 0
+
+    def _keep(self, info_dict):
+        if not self.dump:
+            return
+        if not hasattr(self, "_frames"):
+            self._frames = [[] for _ in range(self.dump)]
+        pix, goal = np.asarray(info_dict["pixels"]), np.asarray(info_dict["goal"])
+        for i in range(min(self.dump, len(pix))):
+            p, g = pix[i], goal[i]
+            while p.ndim > 3:   # history axis: the latest frame
+                p = p[-1]
+            while g.ndim > 3:
+                g = g[-1]
+            if p.shape[-1] != 3:  # channels first
+                p, g = np.moveaxis(p, 0, -1), np.moveaxis(g, 0, -1)
+            self._frames[i].append(np.ascontiguousarray(np.concatenate([p, g], 0).astype(np.uint8)))
+
+    def write_view(self, out_dir, tag=""):
+        import imageio
+        for i, frames in enumerate(getattr(self, "_frames", [])):
+            if not frames:
+                continue
+            path = Path(out_dir) / f"planner_view{tag}_env_{i}.mp4"
+            with imageio.get_writer(path, fps=15, codec="libx264") as w:
+                for f in frames:
+                    w.append_data(f)
+            print(f"planner view ({len(frames)} frames) saved to {path}", flush=True)
+
+
+class WoodPolicy(PlannerView, swm.policy.WorldModelPolicy):
     """[EpiWM addition] Planner whose observations and goal image get the static wood background (+distractor=wood*),
     on the raw frames and with one crop per dataset episode, as train.py applies it (distractor.EpisodeWood)."""
 
@@ -79,10 +116,11 @@ class WoodPolicy(swm.policy.WorldModelPolicy):
         info_dict = dict(info_dict)
         for k in ("pixels", "goal"):
             info_dict[k] = self.wood(np.asarray(info_dict[k]), ids)
+        self._keep(info_dict)
         return super()._prepare_info(info_dict)
 
 
-class RectPolicy(swm.policy.WorldModelPolicy):
+class RectPolicy(PlannerView, swm.policy.WorldModelPolicy):
     """[EpiWM addition] Planner whose observations and goal image get CF-JEPA's sliding rectangles (+distractor=rect<N>),
     on the raw frames, as train.py applies them (distractor.EdgeRects): one set of rectangles per dataset episode,
     each frame showing them where they are at its own step. The observation is `start + k` after k environment
@@ -108,6 +146,7 @@ class RectPolicy(swm.policy.WorldModelPolicy):
         info_dict["pixels"] = np.stack([self.rects(pix[i], ep[i], now[i]) for i in range(len(pix))])
         info_dict["goal"] = np.stack([self.rects(goal[i], ep[i], goal_step[i]) for i in range(len(goal))])
         self._t += 1
+        self._keep(info_dict)
         return super()._prepare_info(info_dict)
 
 
@@ -237,6 +276,10 @@ def run(cfg: DictConfig):
     if len(eval_episodes) < (cfg.world.num_envs if chunk else cfg.eval.num_eval):  # [EpiWM addition: chunk-aware]
         raise ValueError("Not enough episodes with sufficient length for evaluation.")
 
+    # [EpiWM addition] with a wood / rectangle distractor, save what the planner is shown for the first few starts
+    # (+dump_inputs=<n>, default 4; 0 = off): the library's env_<i>.mp4 shows the clean simulator frames
+    if isinstance(policy, PlannerView):
+        policy.dump = int(cfg.get("dump_inputs", 4) or 0)
     world.set_policy(policy)
 
     results_path.mkdir(parents=True, exist_ok=True)
@@ -252,6 +295,8 @@ def run(cfg: DictConfig):
         video=results_path,
     )
     end_time = time.time()
+    if isinstance(policy, PlannerView):  # [EpiWM addition]
+        policy.write_view(results_path, f"_c{ci}" if chunk else "")
     
     print(metrics)
 
