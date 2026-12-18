@@ -35,7 +35,7 @@
 #          change within the window with per-frame noise. STALE_PS (default "0.5 0.75") x in-sample / held-out.
 #          It did not help on TwoRoom with wood (about 30%, as without it).
 #
-# Conditions: rect2 = CF-JEPA's two sliding rectangles (TwoRoom and Reacher; rect<N>, or rect2s5 for the speed per
+# Conditions: rect2 = CF-JEPA's two sliding rectangles (TwoRoom, Reacher, Cube, Push-T; rect<N>, or rect2s5 for the speed per
 # model step), wood = static per-episode background, clean, s12 / 28 = per-frame noise. Reference numbers:
 #   TwoRoom, rectangles N = 2 (CF-JEPA Table III):  LeWM 0.33   SMWM (inverse dynamics) 0.98   CF-JEPA 0.95
 #   TwoRoom, wood (MotionJEPA):                     LeWM 28.8   inverse-dynamics regulariser 100
@@ -66,7 +66,7 @@ case "$ENV_NAME" in
     tworoom) SCRIPT="$DIR/train_epiwm_rorqual.sh";       LATENT_W="${LATENT_W:-0.1}";  WOOD=wood ;;
     cube)    SCRIPT="$DIR/train_epiwm_cube_rorqual.sh";  LATENT_W="${LATENT_W:-0.03}"; WOOD=woodcube ;;
     pusht)   SCRIPT="$DIR/train_epiwm_pusht_rorqual.sh"; LATENT_W="${LATENT_W:-0.1}";  WOOD=wood ;;
-    reacher) SCRIPT="$DIR/train_epiwm_reacher_rorqual.sh"; LATENT_W="${LATENT_W:-0.1}"; WOOD="" ;;
+    reacher) SCRIPT="$DIR/train_epiwm_reacher_rorqual.sh"; LATENT_W="${LATENT_W:-0.1}"; WOOD=woodreacher ;;
     *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht reacher)"; exit 1 ;;
 esac
 mkdir -p outs
@@ -82,8 +82,7 @@ for COND in $CONDITIONS; do
         clean) D="" ;;
         wood)  [ -n "$WOOD" ] || { echo "ERROR: no static-background mask is wired up for $ENV_NAME"; exit 1; }
                D="DISTRACTOR=$WOOD," ;;
-        rect*) [ "$ENV_NAME" = tworoom ] || [ "$ENV_NAME" = reacher ] || { echo "ERROR: the sliding rectangles are only set up for tworoom and reacher"; exit 1; }
-               D="DISTRACTOR=$COND," ;;
+        rect*) D="DISTRACTOR=$COND," ;;   # tworoom, reacher, cube, pusht (worldmodel/distractor.py, RECT_ENVS)
         s12|28) D="DISTRACTOR=$COND," ;;
         *) echo "ERROR: unknown condition '$COND' (rect2 wood clean s12 28)"; exit 1 ;;
     esac

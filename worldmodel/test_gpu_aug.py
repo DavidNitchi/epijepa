@@ -6,6 +6,7 @@ replaces, the depth-1 fast path of epiplexity.action_centred, and h5py's strided
 smoke_test.py runs it too. bench_loader.py repeats the image check on the real dataset and transform chain.
 """
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -31,13 +32,26 @@ def compare_uint8(a, b, what):
 def test_rects():
     g = torch.Generator().manual_seed(0)
     B, T, S = 6, 4, 224
-    for spec, env in (("rect2", "tworoom"), ("rect2s5", "tworoom"), ("rect3", "tworoom"), ("rect2", "reacher")):
-        cpu = EdgeRects(spec, seed=3072, env=env)
+    assets = tempfile.mkdtemp()   # a synthetic cube_static_background.npy (128 px: exercises the resize), with holes
+    bg = torch.randint(0, 256, (128, 128, 3), generator=g).numpy().astype(np.int16)
+    bg[:8, :8] = -1
+    np.save(f"{assets}/cube_static_background.npy", bg)
+    bg224 = torch.from_numpy(bg[np.rint(np.linspace(0, 127, S)).astype(int)[:, None], np.rint(np.linspace(0, 127, S)).astype(int)[None]])
+    for spec, env in (("rect2", "tworoom"), ("rect2s5", "tworoom"), ("rect3", "tworoom"), ("rect2", "reacher"),
+                      ("rect2", "cube"), ("rect3", "pusht")):
+        cpu = EdgeRects(spec, seed=3072, env=env, assets=assets)
         n_ep = 40
         gpu = GpuEdgeRects(cpu, n_ep)
         for kind in ("random", "scene"):
             if kind == "random":   # every alpha and colour combination
                 frames = torch.randint(0, 256, (B, T, 3, S, S), generator=g, dtype=torch.uint8)
+                if env in ("cube", "pusht"):  # half of the pixels show background (within tolerance), or nothing is drawn
+                    back = torch.rand((B, T, 1, S, S), generator=g) < 0.5
+                    if env == "cube":
+                        near = (bg224.permute(2, 0, 1) + torch.randint(-8, 9, (B, T, 3, S, S), generator=g)).clamp(0, 255)
+                    else:
+                        near = torch.randint(245, 256, (B, T, 3, S, S), generator=g)
+                    frames = torch.where(back, near.to(torch.uint8), frames)
             else:                  # white floor, black walls, a red blob near the edge: the TwoRoom look
                 frames = torch.full((B, T, 3, S, S), 255, dtype=torch.uint8)
                 frames[..., 100:110, :] = 0

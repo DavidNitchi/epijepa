@@ -60,10 +60,12 @@
 #   # agent). Runs are tagged _noise28 / _noises12. The four-arm comparison is one command:
 #   #   [DISTRACTOR=s12] bash scripts/launch_distractor_tworoom.sh
 #   sbatch --array=0-1 --export=ALL,DISTRACTOR=28,ARMS="sigreg frame" scripts/train_epiwm_rorqual.sh
-#   # static background, in training and in the evaluation that follows: DISTRACTOR=wood (TwoRoom, Push-T) or
-#   # DISTRACTOR=woodcube (Cube) shows one wood crop per episode wherever a frame shows background, the same
-#   # in every frame of the episode (worldmodel/distractor.py, EpisodeWood). Runs are tagged _noisewood /
-#   # _noisewoodcube. Needs scripts/download_wood_assets_rorqual.sh once; the comparison of all arms is
+#   # static background, in training and in the evaluation that follows: DISTRACTOR=wood shows one wood crop per
+#   # episode wherever a frame shows background, the same in every frame of the episode (worldmodel/distractor.py,
+#   # EpisodeWood). What counts as background depends on the environment, so on Cube and Reacher DISTRACTOR=wood
+#   # is turned into woodcube / woodreacher (their static-background masks); TwoRoom and Push-T use near-white.
+#   # Runs are tagged _noisewood / _noisewoodcube / _noisewoodreacher. Not on Scene (no background mask). Needs
+#   # scripts/download_wood_assets_rorqual.sh once; the comparison of all arms is
 #   #   BACKGROUND=wood bash scripts/launch_comparison.sh
 #   sbatch --array=0-1 --export=ALL,DISTRACTOR=wood,ARMS="sigreg latent",WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
 #   # the two fixes for the static background, each on its own (scripts/launch_background_fixes.sh submits both):
@@ -76,7 +78,8 @@
 #   sbatch --export=ALL,DISTRACTOR=wood,STALE=0.5,ARMS=latent,WEIGHTS=0.1 scripts/train_epiwm_rorqual.sh
 #   # moving distractors, in training and in the evaluation that follows: DISTRACTOR=rect2 is CF-JEPA's protocol,
 #   # two coloured rectangles per episode sliding along the frame edges (worldmodel/distractor.py, EdgeRects;
-#   # TwoRoom and Reacher; rect<N> for N of them). Runs are tagged _noiserect2. All baselines:
+#   # TwoRoom, Reacher, Cube, Push-T; rect<N> for N of them). Cube's rule for what stays in front of them uses the
+#   # wood assets (scripts/download_wood_assets_rorqual.sh). Runs are tagged _noiserect2. All baselines:
 #   #   BACKGROUND=rect2 bash scripts/launch_comparison.sh
 #   sbatch --array=0-3 --export=ALL,DISTRACTOR=rect2,HELDOUT=1,ARMS=latent_act,WEIGHTS="0.1 0.3 1 3" scripts/train_epiwm_rorqual.sh
 #   # warm-up and floor (any epi arm, any env; meant for latent_act; train.py "Warm-up and floor"):
@@ -140,9 +143,15 @@ WEIGHT=${WEIGHTS[$(((IDX / ${#SEEDS[@]}) % ${#WEIGHTS[@]}))]}
 SEED=${SEEDS[$((IDX % ${#SEEDS[@]}))]}
 W_TAG=""; if [ "$WEIGHT" != 0.03 ] && [ "$ARM" != sigreg ]; then W_TAG="_w$WEIGHT"; fi
 H_TAG=""; if [ "${HELDOUT:-0}" = 1 ] && [ "$ARM" != sigreg ]; then H_TAG="_ho"; fi
-DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = corner patch (px), s12 = 12 scattered cells.
-                                   # Static per-episode background: wood (TwoRoom, Push-T), woodcube (Cube).
-                                   # Moving rectangles (CF-JEPA; TwoRoom, Reacher): rect2, rect<N>. 0 = off
+DISTRACTOR="${DISTRACTOR:-0}"      # in train and eval. Per-frame noise: 28 = corner patch (px), s12 = 12 scattered cells
+                                   # (s12 keeps off red pixels, TwoRoom's agent: prefer 28 elsewhere).
+                                   # Static per-episode background: wood (-> woodcube / woodreacher on Cube / Reacher).
+                                   # Moving rectangles (CF-JEPA; TwoRoom, Reacher, Cube, Push-T): rect2, rect<N>. 0 = off
+if [ "$DISTRACTOR" = wood ]; then  # the background mask is per environment (worldmodel/distractor.py, EpisodeWood)
+    case "$ENV_NAME" in
+        cube|reacher) DISTRACTOR="wood$ENV_NAME" ;;
+    esac
+fi
 N_TAG=""; if [ "$DISTRACTOR" != 0 ]; then N_TAG="_noise$DISTRACTOR"; fi
 LATENT_DEPTH="${LATENT_DEPTH:-1}"  # hidden layers in the latent arms' random MLP reservoir (loss.epi.latent_depth)
 D_TAG=""; if [ "$LATENT_DEPTH" != 1 ] && [[ "$ARM" == latent* || "$ARM" == pixel_act ]]; then D_TAG="_mlp$LATENT_DEPTH"; fi
@@ -240,8 +249,16 @@ if [[ "$DISTRACTOR" == wood* ]] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/asse
     echo "ERROR: DISTRACTOR=$DISTRACTOR needs the wood assets. Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
-if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" != tworoom ] && [ "$ENV_NAME" != reacher ]; then
-    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is only set up for tworoom and reacher: what stays in front of the rectangles is defined per environment (worldmodel/distractor.py, RECT_ENVS)."
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" = scene ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is set up for tworoom, reacher, cube and pusht, not scene: what stays in front of the rectangles is defined per environment (worldmodel/distractor.py, RECT_ENVS)."
+    exit 1
+fi
+if [[ "$DISTRACTOR" == wood* ]] && [ "$ENV_NAME" = scene ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR: scene has no static-background mask (worldmodel/distractor.py, EpisodeWood)."
+    exit 1
+fi
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" = cube ] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/assets/wood}/cube_static_background.npy" ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR on cube keeps whatever is not the static background in front of the rectangles: run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
 export DATA_ROOT="$STABLEWM_HOME"    # root holding datasets/<file>; the eval script reads it too

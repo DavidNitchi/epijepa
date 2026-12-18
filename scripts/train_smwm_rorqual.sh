@@ -34,7 +34,7 @@
 # ENV_NAME    cube, reacher, tworoom, pusht (SMWM has no data config for scene)
 # METHOD      smwm (default), sigreg, forward_only: SMWM's three methods that share one model class
 # SEEDS       SMWM's training seeds (default "0"; the paper uses 0-4). Also seeds the per-episode distractors
-# DISTRACTOR  as in train_epiwm_rorqual.sh: 28, s12, wood, woodcube, woodreacher, rect<N>; applied in training AND
+# DISTRACTOR  as in train_epiwm_rorqual.sh: 28, s12, wood (-> woodcube / woodreacher on cube / reacher), rect<N>; applied in training AND
 #             in the evaluation. 0 = off
 # STALE, STALE_CELLS   this repo's stale-noise training augmentation. SMWM's windows are 2 frames, this repo's 4,
 #             and "unchanged within the window" depends on that: with SMWM it hides more
@@ -74,6 +74,11 @@ if [ "$IDX" -ge "${#SEEDS[@]}" ]; then
 fi
 SEED=${SEEDS[$IDX]}
 DISTRACTOR="${DISTRACTOR:-0}"
+if [ "$DISTRACTOR" = wood ]; then  # as train_epiwm_rorqual.sh: the background mask is per environment
+    case "$ENV_NAME" in
+        cube|reacher) DISTRACTOR="wood$ENV_NAME" ;;
+    esac
+fi
 STALE="${STALE:-0}"
 STALE_CELLS="${STALE_CELLS:-1}"
 N_TAG=""; D_ARGS=()
@@ -130,8 +135,16 @@ if [[ "$DISTRACTOR" == wood* ]] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/asse
     echo "ERROR: DISTRACTOR=$DISTRACTOR needs the wood assets. Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
-if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" != tworoom ] && [ "$ENV_NAME" != reacher ]; then
-    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is only set up for tworoom and reacher (worldmodel/distractor.py, RECT_ENVS)."
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" = scene ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR (sliding rectangles) is set up for tworoom, reacher, cube and pusht, not scene (worldmodel/distractor.py, RECT_ENVS)."
+    exit 1
+fi
+if [[ "$DISTRACTOR" == wood* ]] && [ "$ENV_NAME" = scene ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR: scene has no static-background mask (worldmodel/distractor.py, EpisodeWood)."
+    exit 1
+fi
+if [[ "$DISTRACTOR" == rect* ]] && [ "$ENV_NAME" = cube ] && [ ! -s "${EPIWM_WOOD_DIR:-$STABLEWM_HOME/assets/wood}/cube_static_background.npy" ]; then
+    echo "ERROR: DISTRACTOR=$DISTRACTOR on cube needs the wood assets (its static background). Run 'bash scripts/download_wood_assets_rorqual.sh' on a login node first."
     exit 1
 fi
 export DATA_ROOT="$STABLEWM_HOME"    # root holding datasets/<file>; the eval script reads it too

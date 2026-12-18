@@ -148,13 +148,13 @@ every few steps. Checkpoints are written with stable_worldmodel's save_pretraine
            untrained model, so lambda means the same with and without it; `epi_in` logs the in-sample score.
   Distractor: distractor=28 (any arm) overwrites a 28-px corner patch of every frame with random colours, and
            distractor=s12 overwrites 12 randomly placed 14-px cells with random grey levels (never on the agent),
-           both redrawn per frame (distractor.NoisePatch). distractor=wood (TwoRoom, Push-T) and distractor=woodcube
-           (Cube) replace the background with a wood crop that is fixed within an episode and differs between
+           both redrawn per frame (distractor.NoisePatch). distractor=wood (TwoRoom, Push-T), woodcube (Cube) and
+           woodreacher (Reacher) replace the background with a wood crop that is fixed within an episode and differs between
            episodes (distractor.EpisodeWood, MotionJEPA's protocol): predictable in time, irrelevant to the task.
            Evaluate such a model with `eval.py ... +distractor=<same>`.
            distractor=rect2 draws CF-JEPA's moving distractors instead: 2 coloured rectangles per episode sliding
-           along the frame edges at a constant speed (distractor.EdgeRects; rect<N> for N of them; TwoRoom and
-           Reacher). They are predictable in time to the degree one frame reveals their speed, and no action
+           along the frame edges at a constant speed (distractor.EdgeRects; rect<N> for N of them; TwoRoom,
+           Reacher, Cube, Push-T; drawn under the task, by a rule per environment: distractor.RECT_ENVS). They are predictable in time to the degree one frame reveals their speed, and no action
            moves them.
   Stale noise: stale_noise=0.5 (any arm; a training augmentation, never applied in evaluation). On each frame, with
            that probability, every 14-px cell showing only what stayed put through the sample's window is filled
@@ -228,7 +228,7 @@ def load_cfg(argv):
     cfg.run_name, cfg.max_steps, cfg.ckpt_every, cfg.log_every = "unnamed", 60000, 10000, 200
     cfg.out_dir = "runs"
     cfg.distractor = 0  # distractor.py. Per-frame noise: 28 = corner patch of 28 px, s12 = 12 scattered cells. Static
-    #                     per-episode background: wood (white backgrounds), woodcube (Cube). Moving rectangles
+    #                     per-episode background: wood (white backgrounds), woodcube, woodreacher. Moving rectangles
     #                     (CF-JEPA): rect2 = two of them, rect<N>, rect<N>s5 = speed per model step. 0 = off
     cfg.stale_noise = 0  # training augmentation (distractor.StaleNoise): probability, per frame, of filling the cells that
     #                      did not change within the window with random grey. 0 = off. Not applied in evaluation

@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from distractor import RECT_ENVS, EdgeRects, NoisePatch
+from distractor import RECT_ENVS, EdgeRects, EpisodeWood, NoisePatch
 
 
 class GpuEdgeRects:
@@ -31,6 +31,18 @@ class GpuEdgeRects:
         assert rects.keep in RECT_ENVS.values()
         self.rects, self.n_episodes = rects, int(n_episodes)
         self._tables = {}  # (size, device) -> [n_episodes, N, 7] float64: edge, width, start, velocity, r, g, b
+        self._backgrounds = {}  # (h, w, device) -> [3, h, w] int16: the static background, "static" only
+
+    def background(self, h, w, device):
+        """EdgeRects.background resized to (h, w) as distractor.background_mask does it, channels first."""
+        key = (h, w, str(device))
+        if key not in self._backgrounds:
+            bg = self.rects.background
+            if bg.shape[:2] != (h, w):
+                bg = bg[np.rint(np.linspace(0, bg.shape[0] - 1, h)).astype(int)[:, None],
+                        np.rint(np.linspace(0, bg.shape[1] - 1, w)).astype(int)[None]]
+            self._backgrounds[key] = torch.from_numpy(np.ascontiguousarray(np.moveaxis(bg, -1, 0))).to(device=device, dtype=torch.int16)
+        return self._backgrounds[key]
 
     def table(self, size, device):
         key = (size, str(device))
@@ -56,8 +68,16 @@ class GpuEdgeRects:
         if self.rects.keep == "red":   # the agent, at its opacity, as pure red (EdgeRects.draw)
             alpha = (xf[:, :1] - xf[:, 1:].amax(1, keepdim=True)).clamp(0, 255) / 255.0
             front = torch.tensor([255.0, 0.0, 0.0], device=dev).view(1, 3, 1, 1)
-        else:                          # "warm": whatever is not the blue floor, as it is
+        elif self.rects.keep == "warm":  # whatever is not the blue floor, as it is
             alpha = ((xf[:, :1] - xf[:, 2:3] + 45.0) / 40.0).clamp(0, 1)
+            front = xf
+        elif self.rects.keep == "static":  # whatever is not the static background, as it is (distractor.background_mask)
+            bg = self.background(h, w, dev)[None]
+            is_bg = (bg >= 0).all(1, keepdim=True) & ((x.to(torch.int16) - bg).abs().amax(1, keepdim=True) <= EpisodeWood.TOLERANCE)
+            alpha = (~is_bg).float()
+            front = xf
+        else:                            # "white": whatever is not near-white, as it is
+            alpha = (x < EpisodeWood.WHITE).any(1, keepdim=True).float()
             front = xf
         out = x.clone()
         along = torch.arange(w, device=dev)

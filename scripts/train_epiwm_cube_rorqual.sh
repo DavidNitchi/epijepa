@@ -36,6 +36,13 @@
 #   sbatch --array=0-2 --export=ALL,HELDOUT=1,WEIGHTS="0.03 0.1 0.3" scripts/train_epiwm_cube_rorqual.sh
 #   # in-sample latent score with a 2-hidden-layer random MLP reservoir, at its best Cube lambda -> _mlp2 runs:
 #   sbatch --export=ALL,LATENT_DEPTH=2,WEIGHTS="0.03" scripts/train_epiwm_cube_rorqual.sh
+#   # distractors, in training and in the evaluation that follows (scripts/train_epiwm_rorqual.sh, DISTRACTOR):
+#   # wood = static wood background (run as woodcube, tag _noisewoodcube), rect2 = CF-JEPA's two sliding
+#   # rectangles drawn under the arm and the cube (tag _noiserect2), 28 = per-frame noise in a 28-px corner patch.
+#   # wood and rect2 need `bash scripts/download_wood_assets_rorqual.sh` once (login node).
+#   sbatch --export=ALL,DISTRACTOR=wood scripts/train_epiwm_cube_rorqual.sh
+#   sbatch --export=ALL,DISTRACTOR=rect2 scripts/train_epiwm_cube_rorqual.sh
+#   sbatch --export=ALL,DISTRACTOR=28 scripts/train_epiwm_cube_rorqual.sh
 #   # print the commands without running anything (login node):
 #   DRY_RUN=1 bash scripts/train_epiwm_cube_rorqual.sh
 #

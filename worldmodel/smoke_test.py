@@ -420,6 +420,27 @@ for step in range(0, 224, 3):
     changed = (out != arm).any(-1); seen |= changed
     assert changed.sum() >= 49 * 18 - 8 * 49 and (arm[changed] == floor[0, 0]).all(), "only floor pixels are covered: the arm stays in front"
 assert seen.sum() > 0.8 * 49 * 224
+# Cube's rule: whatever is not the static background (woodcube's mask) stays in front; Push-T's: whatever is not white
+assert [rect_env(n) for n in ("ogbench/cube_single_expert.h5", "swm/OGBCube-v0", "pusht_expert_train.h5", "swm/PushT-v1")] \
+    == ["cube", "cube", "pusht", "pusht"]
+with tempfile.TemporaryDirectory() as d:
+    table = np.tile(np.array([120, 110, 90], np.int16), (224, 224, 1))
+    table[:4, :4] = -1                                                                # undefined: never covered
+    np.save(f"{d}/cube_static_background.npy", table)
+    static = EdgeRects("rect1", seed=7, env="cube", assets=d)
+    frame = table.clip(0, 255).astype(np.uint8)
+    frame[:4, :4] = table[4, 4]
+    frame[:, 20:24] = frame[20:24] = frame[:, 200:204] = frame[200:204] = [200, 40, 40]   # the arm through all four bands
+    frame[190:194] = np.clip(table[190:194] + 6, 0, 255)                             # within tolerance: still background (bottom band)
+    seen = np.zeros((224, 224), bool)
+    for step in range(0, 224, 3):
+        out = static(frame[None], 0, step)[0]
+        changed = (out != frame).any(-1); seen |= changed
+        assert not changed[:4, :4].any() and not (changed & (frame == [200, 40, 40]).all(-1)).any(), "the arm stays in front"
+    assert seen.sum() > 0.8 * 49 * 224 and seen[190:194].all()
+pt = white[0].copy(); pt[30:40, :] = [60, 60, 200]                                    # Push-T: a blue bar across the top band
+out = EdgeRects("rect1", seed=1, env="pusht")(np.stack([pt] * 40), np.arange(40), 0)
+assert (out != pt).any() and (out[:, 30:40] == [60, 60, 200]).all(), "Push-T: everything not white stays in front"
 print("moving distractors ok")
 
 # the throughput changes: GPU image pipeline, action_centred fast path, strided h5 read (test_gpu_aug.py)

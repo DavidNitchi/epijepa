@@ -62,6 +62,10 @@
 #   #       python worldmodel/analysis/pixel_act_check.py --out pixact.json
 #   #     then pixel_act as the score (lambda 1 and 3), and as a 20% warm-up before latent_act; px_ratio is logged
 #   #     in the warm-up run, probe_r2 in all of them (read both at 3-5k steps, and after the switch at 12k).
+#   #     RESULT (outs/pixact-29038121.json): negative, so these three were NOT run. The 2x2-pooled CNN barely sees
+#   #     the arm (clean: 0.014 bits with the full arm state), and on rect2 the arm earns nothing and pulls no
+#   #     harder than a control. What is left: docs/reacher_collapse.md section 6, starting with the SIGReg
+#   #     baseline on rect2 below (it logs probe_r2: does anything self-supervised ever encode the arm?).
 #   sbatch --array=0-1 --export=ALL,ARMS=pixel_act,HELDOUT=1,WEIGHTS="1 3",DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,HELDOUT=1,WEIGHTS=1,WARM_REG=pixel_act,WARM_FRAC=0.2,DISTRACTOR=rect2 scripts/train_epiwm_reacher_rorqual.sh
 #   sbatch --export=ALL,ARMS=pixel_act,HELDOUT=1,WEIGHTS=1 scripts/train_epiwm_reacher_rorqual.sh    # clean control

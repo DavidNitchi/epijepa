@@ -9,6 +9,7 @@
 #   ENV_NAME=reacher BACKGROUND=rect2 bash scripts/launch_comparison.sh   # Reacher with the rectangles
 #   ENV_NAME=cube bash scripts/launch_comparison.sh                    # Cube, clean (our own SIGReg and frame controls)
 #   ENV_NAME=cube BACKGROUND=wood bash scripts/launch_comparison.sh    # Cube, static wood background
+#   ENV_NAME=cube BACKGROUND=rect2 bash scripts/launch_comparison.sh   # Cube with the rectangles (under the arm and cube)
 #   ENV_NAME=scene bash scripts/launch_comparison.sh                   # OGBench Scene (clean only)
 #   SEEDS="3072" ENV_NAME=cube BACKGROUND=wood bash scripts/launch_comparison.sh   # one seed
 #   DRY_RUN=1 ENV_NAME=cube BACKGROUND=wood bash scripts/launch_comparison.sh      # print the sbatch commands only
@@ -40,10 +41,10 @@
 # training recipe differs: 10 epochs, batch 64), Cube / Push-T / TwoRoom:
 #   LeWM (SIGReg) 43.6 / 4.0 / 28.8        inverse-dynamics regulariser 76.0 / 83.6 / 100.0
 # against 74 / 96 / 87 on clean frames in the LeWM paper.
-# Needs scripts/download_wood_assets_rorqual.sh once. Runs are tagged _noisewood (TwoRoom, Push-T) or
-# _noisewoodcube (Cube); the clean runs carry no tag and are skipped if they already exist.
+# Needs scripts/download_wood_assets_rorqual.sh once. Runs are tagged _noisewood (TwoRoom, Push-T),
+# _noisewoodcube (Cube) or _noisewoodreacher (Reacher); the clean runs carry no tag and are skipped if they already exist.
 #
-# BACKGROUND=rect2 (TwoRoom and Reacher) is CF-JEPA's moving-distractor protocol (Byrd, Wright & Ha, arXiv:2610.00727;
+# BACKGROUND=rect2 (TwoRoom, Reacher, Cube, Push-T) is CF-JEPA's moving-distractor protocol (Byrd, Wright & Ha, arXiv:2610.00727;
 # worldmodel/distractor.py, EdgeRects): two coloured rectangles per episode, 49 px deep from a random frame edge
 # and 18-36 px wide, sliding along the edge at a constant 3-18 px per step, in training and in evaluation, the
 # goal image included (rect<N> for N of them; rect2s5 if "step" is read as a model step). Their Table III, N = 2,
@@ -70,14 +71,14 @@ case "$ENV_NAME" in
     cube)    SCRIPT="$DIR/train_epiwm_cube_rorqual.sh";  FRAME_W="${FRAME_W:-0.03}"; LATENT_W="${LATENT_W:-0.03}"; WOOD=woodcube ;;
     pusht)   SCRIPT="$DIR/train_epiwm_pusht_rorqual.sh"; FRAME_W="${FRAME_W:-0.1}";  LATENT_W="${LATENT_W:-0.1}";  WOOD=wood ;;
     scene)   SCRIPT="$DIR/train_epiwm_scene_rorqual.sh"; FRAME_W="${FRAME_W:-0.03}"; LATENT_W="${LATENT_W:-0.03}"; WOOD="" ;;
-    reacher) SCRIPT="$DIR/train_epiwm_reacher_rorqual.sh"; FRAME_W="${FRAME_W:-0.03}"; LATENT_W="${LATENT_W:-0.1}"; WOOD="" ;;
+    reacher) SCRIPT="$DIR/train_epiwm_reacher_rorqual.sh"; FRAME_W="${FRAME_W:-0.03}"; LATENT_W="${LATENT_W:-0.1}"; WOOD=woodreacher ;;
     *) echo "ERROR: unknown ENV_NAME '$ENV_NAME' (tworoom cube pusht scene reacher)"; exit 1 ;;
 esac
 case "$BACKGROUND" in
     clean) D_EXPORT="" ;;
     wood)  [ -n "$WOOD" ] || { echo "ERROR: no static-background mask is defined for $ENV_NAME (see worldmodel/distractor.py)"; exit 1; }
            D_EXPORT="DISTRACTOR=$WOOD," ;;
-    rect*) [ "$ENV_NAME" = tworoom ] || [ "$ENV_NAME" = reacher ] || { echo "ERROR: the sliding rectangles are only set up for tworoom and reacher (see worldmodel/distractor.py, RECT_ENVS)"; exit 1; }
+    rect*) [ "$ENV_NAME" != scene ] || { echo "ERROR: the sliding rectangles are set up for tworoom, reacher, cube and pusht, not scene (see worldmodel/distractor.py, RECT_ENVS)"; exit 1; }
            D_EXPORT="DISTRACTOR=$BACKGROUND," ;;
     *) echo "ERROR: unknown BACKGROUND '$BACKGROUND' (clean wood rect2)"; exit 1 ;;
 esac

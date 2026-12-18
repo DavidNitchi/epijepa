@@ -76,8 +76,8 @@ NONTRIVIAL_SETS="${NONTRIVIAL_SETS-$DEFAULT_NONTRIVIAL}"   # extra sets with eva
 CHUNK=50                             # starts per chunk for sets larger than MAX_PARALLEL
 MAX_PARALLEL="${MAX_PARALLEL:-$DEFAULT_PARALLEL}"
 DISTRACTOR="${DISTRACTOR:-0}"        # on observation and goal images: 28 = corner patch, s12 = scattered cells (per-frame
-                                     # noise); wood / woodcube = static per-episode background; rect2 / rect<N> =
-                                     # CF-JEPA's sliding rectangles (TwoRoom, Reacher); 0 = off
+                                     # noise); wood / woodcube / woodreacher = static per-episode background; rect2 / rect<N> =
+                                     # CF-JEPA's sliding rectangles (TwoRoom, Reacher, Cube, Push-T); 0 = off
 EXTRA_ARGS=(); D_NOTE=""
 if [ "$DISTRACTOR" != 0 ]; then EXTRA_ARGS=("+distractor=$DISTRACTOR"); D_NOTE="distractor=$DISTRACTOR"; fi
 

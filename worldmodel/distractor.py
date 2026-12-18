@@ -99,6 +99,7 @@ class NoisePatch:
 #   wood          background = near-white pixels (all channels >= 245): TwoRoom, Push-T
 #   wood<name>    background = pixels within 8 grey levels of <name>_static_background.npy, the per-pixel median
 #                 frame of the dataset (-1 marks pixels that never count): woodcube, woodreacher
+#                 (the training script turns DISTRACTOR=wood into these on Cube and Reacher)
 #
 # The mask is recomputed for every frame from the frame itself, so the agent, the objects and their shadows stay.
 # train.py applies it to the dataset frames (distractor=wood) and eval.py to the planner's observations and goal
@@ -116,6 +117,17 @@ def is_rect(spec):
 
 def assets_dir(assets=None):
     return Path(assets or os.environ.get("EPIWM_WOOD_DIR") or Path(os.environ.get("STABLEWM_HOME", ".")) / "assets" / "wood")
+
+
+def background_mask(frames, bg, tol=8):
+    """Boolean `[..., H, W]`: True where a channels-last uint8 frame is within `tol` grey levels of the static
+    background `bg` (int16 `[h, w, 3]`, negative where undefined: never background). `bg` is resized to the frame
+    by nearest neighbour if needed, as upstream does."""
+    h, w = frames.shape[-3:-1]
+    if bg.shape[:2] != (h, w):
+        bg = bg[np.rint(np.linspace(0, bg.shape[0] - 1, h)).astype(int)[:, None],
+                np.rint(np.linspace(0, bg.shape[1] - 1, w)).astype(int)[None]]
+    return (bg >= 0).all(-1) & (np.abs(frames.astype(np.int16) - bg).max(-1) <= tol)
 
 
 def static_background(name, assets=None):
@@ -159,11 +171,7 @@ class EpisodeWood:
         """Boolean `[..., H, W]`: True where a channels-last uint8 frame shows background."""
         if self.background is None:
             return (frames >= self.WHITE).all(-1)
-        bg, (h, w) = self.background, frames.shape[-3:-1]
-        if bg.shape[:2] != (h, w):  # nearest-neighbour resize, as upstream
-            bg = bg[np.rint(np.linspace(0, bg.shape[0] - 1, h)).astype(int)[:, None],
-                    np.rint(np.linspace(0, bg.shape[1] - 1, w)).astype(int)[None]]
-        return (bg >= 0).all(-1) & (np.abs(frames.astype(np.int16) - bg).max(-1) <= self.TOLERANCE)
+        return background_mask(frames, self.background, self.TOLERANCE)
 
     def __call__(self, frames, episode):
         is_tensor = hasattr(frames, "numpy")
@@ -321,9 +329,16 @@ class StaleNoise:
 #       reacher  the arena floor is blue (R - B between -94 and -48 over the dataset's frames) and the arm is
 #                yellow to orange (R > B), so the arm's opacity is taken as (R - B + 45) / 40, clipped to 0..1,
 #                and the frame's own pixel is kept in front at that opacity. (The dataset renders no target.)
-#     Other environments need their own entry.
+#       cube     "static": whatever is not the static background is kept in front, as it is. The background is
+#                the one woodcube uses (cube_static_background.npy, the dataset's per-pixel median frame; pixels
+#                within 8 grey levels of it count as background, pixels where it is undefined never do), so the
+#                rectangles cover exactly the pixels that woodcube would cover with wood: the arm, the cube and
+#                their shadows stay in front. Needs scripts/download_wood_assets_rorqual.sh.
+#       pusht    "white": whatever is not near-white (any channel < 245) is kept in front, as it is: the
+#                complement of the wood mask, so the agent and the T stay in front.
+#     Other environments need their own entry (Scene has no static background yet).
 
-RECT_ENVS = {"tworoom": "red", "reacher": "warm"}
+RECT_ENVS = {"tworoom": "red", "reacher": "warm", "cube": "static", "pusht": "white"}
 
 
 def rect_env(name):
@@ -344,7 +359,7 @@ class EdgeRects:
 
     DEPTH, WIDTH, SPEED = 49, (18, 36), (3.0, 18.0)   # px into the frame; px along the edge; px per step
 
-    def __init__(self, spec="rect2", seed=0, env="tworoom"):
+    def __init__(self, spec="rect2", seed=0, env="tworoom", assets=None):
         body = str(spec)[len("rect"):]
         assert is_rect(spec) and body and body.replace("s", "", 1).isdigit(), f"distractor spec {spec!r}: expected rect<N> or rect<N>s<stride>"
         n, _, stride = body.partition("s")
@@ -352,6 +367,22 @@ class EdgeRects:
         assert self.n >= 1 and self.stride >= 1, spec
         assert env in RECT_ENVS, f"the sliding rectangles are set up for {sorted(RECT_ENVS)}, not {env!r}"
         self.env, self.keep = env, RECT_ENVS[env]
+        # "static": the environment's static background (int16 [h, w, 3], negative where undefined)
+        self.background = static_background(env, assets) if self.keep == "static" else None
+
+    def front_alpha(self, frame):
+        """(alpha [H, W, 1] float32 in 0..1, front [H, W, 3] float32): what is kept in front of the rectangles of a
+        channels-last uint8 frame, and at what opacity."""
+        if self.keep == "red":     # the agent, at its opacity, as pure red
+            alpha = (frame[..., :1].astype(np.float32) - frame[..., 1:].max(-1, keepdims=True)).clip(0, 255) / 255.0
+            return alpha, np.broadcast_to(np.array([255.0, 0.0, 0.0], np.float32), frame.shape)
+        if self.keep == "warm":    # whatever is not the blue floor, as it is
+            alpha = ((frame[..., :1].astype(np.float32) - frame[..., 2:] + 45.0) / 40.0).clip(0, 1)
+        elif self.keep == "static":  # whatever is not the static background, as it is
+            alpha = (~background_mask(frame, self.background, EpisodeWood.TOLERANCE))[..., None].astype(np.float32)
+        else:                      # "white": whatever is not near-white, as it is
+            alpha = (frame < EpisodeWood.WHITE).any(-1, keepdims=True).astype(np.float32)
+        return alpha, frame.astype(np.float32)
 
     def rects(self, episode, size=224):
         """The episode's rectangles: rows of (edge 0-3 = top, bottom, left, right; width; start; velocity; r, g, b)."""
@@ -367,12 +398,7 @@ class EdgeRects:
         """One channels-last uint8 frame -> a new frame with the episode's rectangles where they are at `step`."""
         h, w = frame.shape[:2]
         assert h == w, "EdgeRects assumes square frames"
-        if self.keep == "red":     # the agent, at its opacity, as pure red
-            alpha = (frame[..., :1].astype(np.float32) - frame[..., 1:].max(-1, keepdims=True)).clip(0, 255) / 255.0
-            front = np.broadcast_to(np.array([255.0, 0.0, 0.0], np.float32), frame.shape)
-        else:                      # "warm": whatever is not the blue floor, as it is
-            alpha = ((frame[..., :1].astype(np.float32) - frame[..., 2:] + 45.0) / 40.0).clip(0, 1)
-            front = frame.astype(np.float32)
+        alpha, front = self.front_alpha(frame)
         out = frame.copy()
         along = np.arange(w)
         for edge, width, start, vel, *colour in self.rects(episode, w):

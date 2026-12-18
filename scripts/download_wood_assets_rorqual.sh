@@ -1,13 +1,13 @@
 #!/bin/bash
 
 # Fetch the three files the static-background distractor needs (worldmodel/distractor.py, EpisodeWood;
-# distractor=wood / woodcube). Run once on a LOGIN node (compute nodes have no internet):
+# distractor=wood / woodcube / woodreacher; also Cube's sliding rectangles, distractor=rect*). Run once on a LOGIN node (compute nodes have no internet):
 #   cd $HOME/epijepa && bash scripts/download_wood_assets_rorqual.sh
 # They come from MotionJEPA's planning code (Karmann et al., arXiv 2609.23881; MIT licence), whose protocol the
 # distractor reproduces, pinned to one commit and checked against the checksums below:
 #   wood_texture.png                 1536x1024 photograph; every episode shows one 224x224 crop of it
 #   cube_static_background.npy       per-pixel median frame of LeWM's Cube data: what counts as background there
-#   reacher_static_background.npy    the same for Reacher (not used by this repo's scripts yet)
+#   reacher_static_background.npy    the same for Reacher (woodreacher)
 # They go to $STABLEWM_HOME/assets/wood (STABLEWM_HOME defaults to $SCRATCH/stablewm), with the licence text.
 # 3.9 MB in total. Safe to re-run: files that are present and intact are kept.
 
